@@ -134,7 +134,10 @@ struct RelayPanel: View {
               text: Binding(
                 get: { d.relayAddress },
                 set: {
+                  // SwiftUI can write the same field value back when the sheet reopens.
+                  guard d.relayAddress != $0 else { return }
                   d.relayAddress = $0
+                  if RelayPreference.testApplies(d.relayTested, to: $0) { return }
                   d.relayTested = nil
                   d.relayNote = ""
                 })
@@ -160,7 +163,8 @@ struct RelayPanel: View {
           Button("已在本人 iPhone 收到测试，开启转发") { d.enableRelay() }
             .buttonStyle(.borderedProminent)
             .disabled(
-              d.relayTested == nil || d.relaySending || !d.logged || d.lastCheck.isEmpty
+              !RelayPreference.testApplies(d.relayTested, to: d.relayAddress) || d.relaySending
+                || !d.logged || d.lastCheck.isEmpty
                 || d.relaySlot.isEmpty || d.errors > 0)
           if !d.logged || d.lastCheck.isEmpty || d.relaySlot.isEmpty || d.errors > 0 {
             Text("开启前需登录 F40，确认卡槽并完成收件箱刷新。").font(.caption)

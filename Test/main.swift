@@ -147,3 +147,11 @@ precondition(pref.matches("fixture","slot:0"))
 precondition(!pref.matches(nil,"slot:0") && !pref.matches("fixture","slot:1"))
 precondition(try! JSONDecoder().decode(RelayPreference.self,from:JSONEncoder().encode(pref))==pref)
 print("PASS iMessage relay baselines, duplicates, slot changes, content modes and recipients")
+
+let testedMailbox = "test@example.invalid"
+precondition(RelayPreference.testApplies(testedMailbox, to: testedMailbox))
+precondition(RelayPreference.testApplies(testedMailbox, to: " " + testedMailbox + " "))
+precondition(!RelayPreference.testApplies(testedMailbox, to: "other@example.invalid"))
+precondition(!RelayPreference.testApplies(testedMailbox, to: ""))
+precondition(!RelayPreference.testApplies(nil, to: ""))
+print("PASS relay confirmation remains bound to exactly the tested address")

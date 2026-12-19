@@ -56,6 +56,10 @@ struct RelayPreference: Codable, Equatable {
     else { return nil }
     return text
   }
+  static func testApplies(_ tested: String?, to input: String) -> Bool {
+    guard let tested else { return false }
+    return tested == email(input)
+  }
   func matches(_ id: String?, _ currentSlot: String) -> Bool {
     !deviceID.isEmpty && id == deviceID && !slot.isEmpty && slot == currentSlot
       && Self.email(destination) == destination
