@@ -80,6 +80,7 @@ struct Letter:Identifiable {
 }
 struct Inbox {
     private var rows:[Int:[Letter]] = [:]
+    var snapshots:[Int:[Letter]] {rows}
     var list:[Letter] {
         var seen=Set<String>()
         return (rows[1,default:[]]+rows[0,default:[]]).sorted{$0.date>$1.date}.filter{ seen.insert($0.recordKey).inserted }

@@ -113,3 +113,37 @@ for order in [[0,1],[1,0]] {
     precondition(mirrored.update(order[1],Letter.parse(["messages":[m,alt]],store:order[1])!) == 1)
 }
 print("PASS numeric SMS and mirrored inbox counts")
+
+// In-memory only. No Apple events, SIM or network traffic.
+func relayLetter(_ id:String,_ stamp:String,_ message:String="测试来信") -> Letter {
+    Letter(sender:"test-sender",date:stamp,text:message,unread:true,id:id)
+}
+let historical=relayLetter("1-0","26,12,10,09,10,00,+32")
+let incoming=relayLetter("1-1","26,12,10,09,10,01,+32","验证码 123456")
+let mirror=relayLetter("0-9","2026,12,10,9,10,1,+32","验证码 123456")
+var relay=RelayWindow()
+precondition(relay.receive([1:[historical],0:[]]).isEmpty)
+precondition(relay.receive([1:[historical,incoming],0:[mirror]]).count==1)
+precondition(relay.receive([1:[],0:[]]).isEmpty)
+precondition(relay.receive([0:[mirror],1:[historical]]).isEmpty)
+precondition(relay.receive([0:[relayLetter("0-27","26,12,09,09,10,00")]]).isEmpty)
+precondition(relay.receive([0:[relayLetter("0-28","")]]).isEmpty)
+var reconnected=RelayWindow()
+precondition(reconnected.receive([1:[incoming]]).isEmpty)
+precondition(reconnected.receive([0:[historical]]).isEmpty)
+precondition(reconnected.receive([1:[relayLetter("1-5","26,12,10,09,10,03")]]).count==1)
+precondition(RelayMode.full.message([incoming])!.hasSuffix(incoming.text))
+precondition(RelayMode.full.message([incoming])!.contains(incoming.sender))
+precondition(!RelayMode.filtered.message([incoming])!.contains("123456"))
+precondition(RelayMode.filtered.message([historical])!.contains(historical.text))
+precondition(!RelayMode.notice.message([incoming])!.contains(incoming.sender))
+precondition(RelayMode.full.message(Array(repeating:incoming,count:9))!.contains("9 条"))
+precondition(RelayMode.full.message([])==nil)
+for invalid in ["", "+12345678", "a@example.invalid,b@example.invalid","a@b","a@c.invalid\nx", "a@@b.example"] {
+    precondition(RelayPreference.email(invalid)==nil)
+}
+let pref=RelayPreference(destination:"test+me@example.invalid",mode:.full,deviceID:"fixture",slot:"slot:0")
+precondition(pref.matches("fixture","slot:0"))
+precondition(!pref.matches(nil,"slot:0") && !pref.matches("fixture","slot:1"))
+precondition(try! JSONDecoder().decode(RelayPreference.self,from:JSONEncoder().encode(pref))==pref)
+print("PASS iMessage relay baselines, duplicates, slot changes, content modes and recipients")

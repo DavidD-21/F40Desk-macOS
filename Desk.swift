@@ -37,6 +37,14 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
     @Published var status="等待 USB 网卡"
     @Published var sms="登录后检查收件箱"
     @Published var inbox=Inbox()
+    @Published var relayConfig=UserDefaults.standard.data(forKey:"F40.relay").flatMap{try? JSONDecoder().decode(RelayPreference.self,from:$0)}
+    @Published var relayAddress=""
+    @Published var relayMode=RelayMode.notice
+    @Published var relayPanel=false
+    @Published var relaySending=false
+    @Published var relayTested:String?
+    @Published var relayNote=""
+    var relayWindow=RelayWindow()
     @Published var show=false
     @Published var admin=true
     @Published var busy=false
@@ -78,6 +86,8 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
     func reset(){
         lab.stopAuto();flow=Stats();selectedSIM="";history=[];search="";keyInput="";confirmAction="";slotPending=false
         hotspot=nil;pendingMode=nil;changing=false;hotspotNote=""
+        relayWindow=RelayWindow()
+        if relayConfig != nil {relayNote="已暂停，等待登录和首次收件箱刷新。"}
         generation+=1; logged=false;admin=true;show=false;inbox=Inbox();count=0;run=nil;latest=nil
         sms="等待管理页登录";lastCheck="";lastSMS = .distantPast;errors=0;next = .distantPast
     }
@@ -169,11 +179,13 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
         if Date().timeIntervalSince(lastSMS)<9{return}
         lastSMS=Date()
         var success=[String](),added=0
+        var snapshots=[Int:[Letter]]()
         for store in [1,0] {
             let query="cmd=sms_data_total&page=0&data_per_page=100&mem_store=\(store)&tags=10&order_by=order%20by%20id%20desc"
             let obj=await get(query)
             guard generation==gen else{return}
             if let obj,let list=Letter.parse(obj,store:store){
+                snapshots[store]=list
                 added+=inbox.update(store,list)
                 success.append(store==1 ? "设备":"SIM")
             }
@@ -186,6 +198,7 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
         errors=0
         lastCheck=Date().formatted(date:.omitted,time:.standard)
         sms=success.joined(separator:" + ")+" · 最近收信 \(inbox.list.count) 条"+(success.count<2 ? "（仅一个存储区可读）":"")
+        processRelay(snapshots)
         if added>0 {
             count+=added
             if alerts {
@@ -244,6 +257,7 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
     func appendSample(_ r:Reading,_ extra:ObjectMap?) async {
         let value=Stats(extra ?? [:]);let now=Date()
         if !flow.slot.isEmpty && !value.slot.isEmpty && flow.slot != value.slot {
+            relayWindow=RelayWindow()
             inbox=Inbox();count=0;show=false;search="";selectedSIM="卡槽已变更";history=[]
         }
         flow=value

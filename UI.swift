@@ -105,6 +105,9 @@ struct Panel: View {
         }
       }
       Spacer()
+      Button { d.relayPanel=true } label: {
+        Label(d.relayConfig == nil ? "转到 iPhone":"转发已开",systemImage:"iphone")
+      }.help(d.relayNote.isEmpty ? "通过 iMessage 转发新短信" : d.relayNote)
       if d.logged && active {
         Button {
           if d.admin {
@@ -183,6 +186,7 @@ struct Panel: View {
     .frame(minWidth: 838, minHeight: 605)
     .background(Ink.workspace(scheme))
     .accentColor(scheme == .dark ? Ink.mint : Ink.ocean)
+    .sheet(isPresented:$d.relayPanel){RelayPanel(d:d)}
     .alert(
       d.confirmAction,
       isPresented: Binding(
@@ -237,6 +241,12 @@ struct Tray: View {
   var body: some View {
     Text(d.status)
     Text(d.sms)
+    Button(d.relayConfig == nil ? "转到 iPhone…" : "管理 iMessage 转发…") {
+      d.show=false
+      openWindow(id:"main")
+      NSApp.activate(ignoringOtherApps:true)
+      d.relayPanel=true
+    }
     Text("↓ " + throughput(d.flow.down) + "    ↑ " + throughput(d.flow.up))
     ForEach([0, 1, 3], id: \.self) { i in
       Button(i == 0 ? "打开概览" : (i == 1 ? "短信收件箱" : "网络工具")) {
