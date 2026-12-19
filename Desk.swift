@@ -1,0 +1,277 @@
+import SwiftUI
+import WebKit
+import UserNotifications
+
+let baseURL=URL(string:"http://192.168.0.1/index.html")!
+@MainActor final class Desk:NSObject,ObservableObject,WKNavigationDelegate,UNUserNotificationCenterDelegate {
+    let web:WKWebView
+    @Published var hotspot:Hotspot?
+    @Published var pendingMode:Hotspot?
+    @Published var changing=false
+    @Published var hotspotNote=""
+    let lab=NetworkLab()
+    @Published var flow=Stats()
+    @Published var history:[Sample]=[]
+    @Published var signalMetric=0
+    @Published var selectedSIM=""
+    @Published var book=UserDefaults.standard.data(forKey:"F40.usage").flatMap{try? JSONDecoder().decode(UsageBook.self,from:$0)} ?? UsageBook()
+    @Published var calibration=""
+    @Published var limitInput=""
+    @Published var budgetStatus=""
+    @Published var keyInput=""
+    @Published var keyNote=""
+    @Published var remembered=UserDefaults.standard.string(forKey:"F40.trusted") != nil
+    @Published var compact=UserDefaults.standard.bool(forKey:"F40.compact") {didSet{UserDefaults.standard.set(compact,forKey:"F40.compact")}}
+    @Published var search=""
+    @Published var onlyNew=false
+    @Published var copied=false
+    @Published var confirmAction=""
+    @Published var selection=0 {didSet{if selection != 1 {show=false;search=""};if selection != 5 {keyInput=""}}}
+    var triedLogin=false
+    var persistedAt=Date.distantPast
+    var lastInspect=Date.distantPast
+    var endObserver:NSObjectProtocol?
+    var slotPending=false
+    @Published var device=""
+    @Published var logged=false
+    @Published var status="等待 USB 网卡"
+    @Published var sms="登录后检查收件箱"
+    @Published var inbox=Inbox()
+    @Published var show=false
+    @Published var admin=true
+    @Published var busy=false
+    @Published var count=0
+    @Published var alerts=false {didSet{UserDefaults.standard.set(alerts,forKey:"F40.alerts")}}
+    @Published var latest:Reading?
+    @Published var sets=[[Reading](),[Reading]()]
+    @Published var run:Int?
+    @Published var lastCheck=""
+    @Published var paused=false
+    var tickTimer:Timer?
+    var next=Date.distantPast, lastSMS=Date.distantPast
+    var generation=0
+    var errors=0
+    var appObserver:NSObjectProtocol?
+    override init(){
+        let config=WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.preferences.javaScriptCanOpenWindowsAutomatically=false
+        web=WKWebView(frame:.zero,configuration:config)
+        super.init()
+        web.navigationDelegate=self
+        UNUserNotificationCenter.current().delegate=self
+        appObserver=NotificationCenter.default.addObserver(forName:NSApplication.didResignActiveNotification,object:nil,queue:.main){ [weak self] _ in
+            Task { @MainActor in self?.show=false;self?.search="" }
+        }
+        limitInput=String(book.budget)
+        alerts=UserDefaults.standard.bool(forKey:"F40.alerts")
+        endObserver=NotificationCenter.default.addObserver(forName:NSApplication.willTerminateNotification,object:nil,queue:.main){ [weak self] _ in
+            MainActor.assumeIsolated { self?.cleanup() }
+        }
+        tickTimer=Timer.scheduledTimer(withTimeInterval:1,repeats:true){[weak self] _ in Task { @MainActor in self?.tick() } }
+        tick()
+    }
+    func webView(_ webView:WKWebView, decidePolicyFor action:WKNavigationAction,decisionHandler:@escaping(WKNavigationActionPolicy)->Void){
+        guard let u=action.request.url else {decisionHandler(.cancel);return}
+        decisionHandler((u.scheme=="http" && u.host=="192.168.0.1" && (u.port ?? 80)==80 && !device.isEmpty) || u.absoluteString=="about:blank" ? .allow:.cancel)
+    }
+    func reset(){
+        lab.stopAuto();flow=Stats();selectedSIM="";history=[];search="";keyInput="";confirmAction="";slotPending=false
+        hotspot=nil;pendingMode=nil;changing=false;hotspotNote=""
+        generation+=1; logged=false;admin=true;show=false;inbox=Inbox();count=0;run=nil;latest=nil
+        sms="等待管理页登录";lastCheck="";lastSMS = .distantPast;errors=0;next = .distantPast
+    }
+    func connect(){
+        reset()
+        guard let path=zteInterface() else { device="";status="请插入 F40，确认网段为 192.168.0.x";return }
+        device=path;lab.inspect(path);status="在下方的中兴管理页登录"
+        web.load(URLRequest(url:baseURL,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:8))
+    }
+    func closeSession(){
+        paused=true;reset();status="已停止读取";web.stopLoading()
+        web.loadHTMLString("",baseURL:nil)
+        web.configuration.websiteDataStore.removeData(ofTypes:WKWebsiteDataStore.allWebsiteDataTypes(),modifiedSince:.distantPast){}
+    }
+    func tick(){
+        if paused {lab.stopAuto();return}
+        let path=zteInterface() ?? ""
+        if path != device {
+            if path.isEmpty {
+                closeSession();device="";triedLogin=false;paused=false;status="已拔出，等待重新连接";sets=[[],[]]
+            }else{connect()}
+            return
+        }
+        if Date().timeIntervalSince(lastInspect)>12 {lab.inspect(device);lastInspect=Date()}
+        if logged {lab.tick()}
+        guard !device.isEmpty,!changing,!busy,Date()>=next else{return}
+        if web.isLoading || web.url?.host != baseURL.host {return}
+        let route=web.url?.fragment ?? ""
+        guard !route.isEmpty, route != "login", !route.contains("wizard") else {
+            if logged {reset();status="会话已结束，请重新登录"}
+            if route=="login" {tryLogin()}
+            return
+        }
+        if !logged {
+            logged=true;triedLogin=true;admin=false;status="正在读取设备状态";busy=true
+            let id=generation
+            Task {
+                try? await Task.sleep(nanoseconds:480_000_000)
+                await captureSlot(id);busy=false
+                if generation==id {checkHotspot()}
+            }
+            return
+        }
+        busy=true
+        let gen=generation
+        Task {
+            await refresh(gen)
+            busy=false
+            next=Date().addingTimeInterval(run != nil ? 2 : (errors>0 ? 15 : 3))
+        }
+    }
+    func get(_ query:String) async ->ObjectMap? {
+        guard !paused,logged,web.url?.host==baseURL.host,zteInterface()==device else{return nil}
+        let js="""
+        if(location.origin!=='http://192.168.0.1' || location.hash==='#login')return null;
+        const c=new AbortController(),t=setTimeout(()=>c.abort(),5000);
+        try{
+          const r=await fetch('/goform/goform_get_cmd_process?isTest=false&'+query,
+            {method:'GET',credentials:'same-origin',cache:'no-store',redirect:'error',signal:c.signal,headers:{'X-Requested-With':'XMLHttpRequest'}});
+          if(!r.ok)return null;
+          const s=await r.text();
+          if(s.length>2500000)return null;
+          return JSON.parse(s);
+        }catch(e){return null}finally{clearTimeout(t)}
+        """
+        let obj:Any? = await withCheckedContinuation { continuation in
+            web.callAsyncJavaScript(js,arguments:["query":query],in:nil,in:.defaultClient) { result in continuation.resume(returning:try? result.get()) }
+        }
+        return obj as? ObjectMap
+    }
+    func refresh(_ gen:Int) async {
+        let state=await get("cmd=network_type,ppp_status,wan_active_band,nr5g_action_band,Z5g_rsrp,Z5g_rsrq,Z5g_SINR,lte_rsrp,lte_snr,lte_rsrq,sms_unread_num&multi_data=1")
+        guard generation==gen else{return}
+        if let state,Reading(state).rsrp != nil {
+            let extra=await get(Stats.query)
+            guard generation==gen else{return}
+            let r=Reading(state)
+            if web.url?.fragment=="home" {await captureSlot(gen)}
+            guard generation==gen else{return}
+            await appendSample(r,extra)
+            guard generation==gen else{return}
+            latest=r;status="USB 已连接 · "+r.band
+            if let i=run,r.sinr != nil {
+                if let prev=sets[i].last,prev.band != r.band {sets[i]=[]}
+                sets[i].append(r)
+                if sets[i].count>=12 {run=nil}
+            }
+        } else {latest=nil;flow=Stats();run=nil;status="暂未读取到信号参数，请检查登录状态"}
+        if Date().timeIntervalSince(lastSMS)<9{return}
+        lastSMS=Date()
+        var success=[String](),added=0
+        for store in [1,0] {
+            let query="cmd=sms_data_total&page=0&data_per_page=100&mem_store=\(store)&tags=10&order_by=order%20by%20id%20desc"
+            let obj=await get(query)
+            guard generation==gen else{return}
+            if let obj,let list=Letter.parse(obj,store:store){
+                added+=inbox.update(store,list)
+                success.append(store==1 ? "设备":"SIM")
+            }
+        }
+        if success.isEmpty {
+            errors+=1;sms="未获得短信列表 · 请检查登录或固件支持"
+            if errors>=3 {status="读取暂停，请点重新连接";paused=true;show=false;run=nil}
+            return
+        }
+        errors=0
+        lastCheck=Date().formatted(date:.omitted,time:.standard)
+        sms=success.joined(separator:" + ")+" · 最近收信 \(inbox.list.count) 条"+(success.count<2 ? "（仅一个存储区可读）":"")
+        if added>0 {
+            count+=added
+            if alerts {
+                let note=UNMutableNotificationContent()
+                note.title="F40 收到新短信";note.body="请在本机收件箱中查看。";note.sound = .default
+                try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier:"f40.new",content:note,trigger:nil))
+            }
+        }
+    }
+    func toggleAlerts(){
+        if alerts {alerts=false;return}
+        Task {alerts=(try? await UNUserNotificationCenter.current().requestAuthorization(options:[.alert,.sound])) ?? false}
+    }
+    nonisolated func userNotificationCenter(_ center:UNUserNotificationCenter,willPresent notification:UNNotification) async ->UNNotificationPresentationOptions { [.banner,.sound] }
+    func sample(_ i:Int) {
+        if run==i {sets[i]=[];run=nil;return}
+        sets[i]=[];run=i;next = .distantPast
+    }
+    var result:String {
+        guard sets.allSatisfy({$0.count==12}),let a=median(sets[0].compactMap(\.sinr)),let b=median(sets[1].compactMap(\.sinr)) else{
+            return "先测 A，再将网卡移到另一侧或远离金属遮挡后测 B。每组 12 次，约 30 秒。"
+        }
+        if sets[0].first?.band != sets[1].first?.band {return "频段发生变化，建议在相同频段下重测。"}
+        let d=abs(a-b)
+        return d<2 ? "两处 SINR 中位数相差不足 2 dB。建议复测，暂不判断优劣。" : "位置 \(a>b ? "A":"B") 的 SINR 中位数高 \(fmt(d)) dB。建议在这个位置复测。"
+    }
+}
+
+@MainActor extension Desk {
+    var visibleMessages:[Letter] {
+        inbox.list.filter { m in
+            (!onlyNew || m.unread) && (search.isEmpty || m.text.localizedCaseInsensitiveContains(search) || m.sender.contains(search))
+        }
+    }
+    func copyCode(_ code:String){
+        let board=NSPasteboard.general
+        board.clearContents()
+        board.setString(code,forType:.string)
+        board.setData(Data(),forType:.init("org.nspasteboard.ConcealedType"))
+        let stamp=board.changeCount
+        copied=true
+        Task {try? await Task.sleep(nanoseconds:2_000_000_000);copied=false}
+        Task {try? await Task.sleep(nanoseconds:60_000_000_000);if board.changeCount==stamp {board.clearContents()}}
+    }
+    func persist(){
+        if let data=try? JSONEncoder().encode(book) {UserDefaults.standard.set(data,forKey:"F40.usage")}
+    }
+    func setBudget(){
+        guard let n=Double(limitInput), n.isFinite,n>=0,n<=100000 else{budgetStatus="请输入有效的月预算";return}
+        if !calibration.isEmpty {
+            guard let m=Double(calibration),m.isFinite,m>=0,m<=100000 else{budgetStatus="请检查校准数值";return}
+            book.calibrate(m*1e9,now:Date());calibration=""
+        }
+        book.budget=n;book.warned="";persist();budgetStatus="已保存到本机"
+    }
+    func appendSample(_ r:Reading,_ extra:ObjectMap?) async {
+        let value=Stats(extra ?? [:]);let now=Date()
+        if !flow.slot.isEmpty && !value.slot.isEmpty && flow.slot != value.slot {
+            inbox=Inbox();count=0;show=false;search="";selectedSIM="卡槽已变更";history=[]
+        }
+        flow=value
+        history.append(Sample(date:now,reading:r,flow:value))
+        if history.count>240 {history.removeFirst(history.count-240)}
+        if value.cumulative != nil {
+            book.record(value,now:now)
+            let level=alerts ? book.alert(now) : nil
+            if now.timeIntervalSince(persistedAt)>30 || level != nil {persist();persistedAt=now}
+            if let l=level {
+                let content=UNMutableNotificationContent()
+                content.title="F40 流量提醒";content.body="本机估算用量已达到本月预算的 \(l)%"
+                try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier:"f40.budget",content:content,trigger:nil))
+            }
+        }
+    }
+    var menuTitle:String {
+        let tag=count>0 ? " ✉ \(count)":""
+        guard let r=latest, !paused else{return "F40"+tag}
+        let mode=r.band.contains("RedCap") ? "5G":"4G"
+        return mode+(compact ? "":" ↓"+throughput(flow.down))+tag
+    }
+    var bars:Int {
+        if let b=flow.bars{return min(4,b)}
+        guard let power=latest?.rsrp else{return 0}
+        return power >= -85 ? 4 : (power >= -95 ? 3:(power >= -105 ? 2:1))
+    }
+    func cleanup(){
+        lab.stopAuto(); persist()
+    }
+}

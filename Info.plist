@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>F40Desk</string>
+<key>CFBundleIdentifier</key><string>local.f40desk.client</string>
+<key>CFBundleExecutable</key><string>F40Desk</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>2.1.1</string>
+<key>CFBundleVersion</key><string>6</string>
+<key>NSLocalNetworkUsageDescription</key><string>连接 USB 中兴 F40 的 192.168.0.1 管理页，读取短信、信号和控制设备热点。</string>
+<key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/><key>NSExceptionDomains</key><dict><key>192.168.0.1</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict></dict></dict>
+</dict></plist>
