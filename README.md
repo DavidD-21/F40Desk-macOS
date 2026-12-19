@@ -1,5 +1,7 @@
 # F40 Desk
 
+**macOS · SwiftUI · 2.1.1**　[MIT License](LICENSE)
+
 中兴 F40 RedCap 的原生 macOS 控制台。通过 USB 查看蜂窝网络、收短信、管理热点。Mac 可以继续优先使用家里的 Wi-Fi。
 
 ![F40 Desk 浅色概览，使用模拟数据](Docs/overview.jpg)
@@ -11,6 +13,8 @@
 需要 macOS、Xcode 或带 Swift 编译器的 Xcode 命令行工具。已在 Apple Silicon 上用 Swift 6.4、Swift 5 语言模式构建。项目不依赖第三方包。
 
 ```bash
+git clone https://github.com/DavidD-21/F40Desk-macOS.git
+cd F40Desk-macOS
 bash build.sh
 open F40Desk.app
 ```
@@ -44,3 +48,7 @@ open F40Desk.app
 [查看操作指南和故障排查](Docs/guide.md)
 
 独立开发的非官方工具，与中兴通讯无隶属关系。
+
+## 反馈问题
+
+提交 Issue 时请附 macOS 版本、F40 固件版本和复现步骤。请勿上传管理密码、短信、验证码、完整设备标识或未打码的原厂管理页面。
