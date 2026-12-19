@@ -10,18 +10,37 @@ import SwiftUI
     guard !paused, logged, !device.isEmpty, zteInterface() == device else { return nil }
     return Vault.identity(device)
   }
+  func checkRelayAccess() {
+    guard !relaySending else { return }
+    relaySending = true
+    Task {
+      defer { relaySending = false }
+      relayNote = await MessagesBridge.prepare(ask: false) ?? "已获自动化权限，尚未验证手机送达。"
+    }
+  }
   func sendRelayTest() {
     guard relayConfig == nil, !relaySending,
       let target = RelayPreference.email(relayAddress)
     else { return }
     relayTested = nil
     relaySending = true
-    defer { relaySending = false }
-    if let problem = MessagesBridge.submit(to: target, body: MessagesBridge.testBody) {
-      relayNote = problem
-    } else {
-      relayTested = target
-      relayNote = "测试请求已交给“信息”。请先在 iPhone 的对话中核对。"
+    relayNote = "正在检查自动化权限，请留意系统提示。"
+    Task {
+      defer { relaySending = false }
+      if let problem = await MessagesBridge.prepare(ask: true) {
+        relayNote = problem
+        return
+      }
+      guard relayPanel, RelayPreference.email(relayAddress) == target else {
+        relayNote = "已取消，未发送测试信息。"
+        return
+      }
+      if let problem = MessagesBridge.submit(to: target, body: MessagesBridge.testBody) {
+        relayNote = problem
+      } else {
+        relayTested = target
+        relayNote = "测试请求已交给“信息”。请先在 iPhone 的对话中核对。"
+      }
     }
   }
   func enableRelay() {
@@ -51,7 +70,7 @@ import SwiftUI
     relayWindow = RelayWindow()
     relayNote = "已关闭并清除接收邮箱。此前发出的副本仍在“信息”中。"
   }
-  func processRelay(_ snapshots: [Int: [Letter]]) {
+  func processRelay(_ snapshots: [Int: [Letter]]) async {
     guard let config = relayConfig, !relaySending else { return }
     guard config.matches(relayIdentity(), relaySlot) else {
       relayWindow = RelayWindow()
@@ -65,7 +84,11 @@ import SwiftUI
     guard let text = config.mode.message(items) else { return }
     relaySending = true
     defer { relaySending = false }
-    if let problem = MessagesBridge.submit(to: config.destination, body: text) {
+    let session = generation
+    let permissionError = await MessagesBridge.prepare(ask: false)
+    guard session == generation, relayConfig == config, config.matches(relayIdentity(), relaySlot)
+    else { return }
+    if let problem = permissionError ?? MessagesBridge.submit(to: config.destination, body: text) {
       disableRelay()
       relayNote = "转发已关闭。" + problem + " 未自动重发，请在本机收件箱核对。"
     } else {
@@ -98,7 +121,11 @@ struct RelayPanel: View {
         }
       } else {
         Tile {
-          SectionLabel("1   测试接收地址", "message.fill")
+          HStack {
+            SectionLabel("1   测试接收地址", "message.fill")
+            Spacer()
+            Button("检查权限") { d.checkRelayAccess() }.disabled(d.relaySending)
+          }
           Text("填写 iPhone「设置 → App → 信息 → 发送与接收」中已勾选的本人邮箱。首次使用需要允许控制“信息”。")
             .foregroundStyle(.secondary)
           HStack {
@@ -111,7 +138,7 @@ struct RelayPanel: View {
                   d.relayTested = nil
                   d.relayNote = ""
                 })
-            ).textFieldStyle(.roundedBorder)
+            ).textFieldStyle(.roundedBorder).disabled(d.relaySending)
             Button("发送测试信息") { d.sendRelayTest() }
               .disabled(
                 RelayPreference.email(d.relayAddress) == nil || d.relaySending

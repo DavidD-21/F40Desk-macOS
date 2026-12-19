@@ -198,7 +198,8 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
         errors=0
         lastCheck=Date().formatted(date:.omitted,time:.standard)
         sms=success.joined(separator:" + ")+" · 最近收信 \(inbox.list.count) 条"+(success.count<2 ? "（仅一个存储区可读）":"")
-        processRelay(snapshots)
+        await processRelay(snapshots)
+        guard generation==gen else{return}
         if added>0 {
             count+=added
             if alerts {

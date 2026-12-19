@@ -3,6 +3,10 @@ import AppKit
 @main struct BridgeCheck {
   @MainActor static func main() {
     var error: NSDictionary?
+    precondition(MessagesBridge.problem(for: 0) == nil)
+    precondition(MessagesBridge.problem(for: -1743)?.contains("自动化") == true)
+    precondition(MessagesBridge.problem(for: -1712)?.contains("未知") == true)
+    precondition(MessagesBridge.problem(for: -1728) != nil)
     let script = NSAppleScript(source: MessagesBridge.source)!
     guard script.compileAndReturnError(&error) else {
       print("Script compile error:", error ?? [:])
