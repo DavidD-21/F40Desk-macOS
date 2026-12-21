@@ -4,7 +4,25 @@ import UserNotifications
 
 let baseURL=URL(string:"http://192.168.0.1/index.html")!
 @MainActor final class Desk:NSObject,ObservableObject,WKNavigationDelegate,UNUserNotificationCenterDelegate {
-    let web:WKWebView
+    private(set) var web:WKWebView
+    @Published private(set) var link: F40Link?
+    @Published var pairedDeviceID = HotspotPair.load()?.deviceID
+    var device: String { link?.interface ?? "" }
+    var connectionName: String { link?.label ?? "F40" }
+    var wifiOnly: Bool { link?.wirelessOnly == true }
+    var paired: Bool { link != nil && pairedDeviceID == link?.deviceID }
+    var currentDeviceID: String? {
+        guard !paused, let link, link.sameSession(as: F40Link.current()) else { return nil }
+        return link.deviceID
+    }
+    var waitingText: String {
+        if paused { return "轮询已停止，可重新连接。" }
+        return pairedDeviceID == nil
+          ? "请用 USB 连接 F40，登录并记住这台设备后即可通过 Wi-Fi 自动连接。"
+          : "正在等待已配对的 F40。请连接它的 Wi-Fi 或接入 USB。"
+    }
+    private var pageRetries = 0
+    private var retryAfter = Date.distantPast
     @Published var hotspot:Hotspot?
     @Published var pendingMode:Hotspot?
     @Published var changing=false
@@ -27,20 +45,28 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
     @Published var copied=false
     @Published var confirmAction=""
     @Published var selection=0 {didSet{if selection != 1 {show=false;search=""};if selection != 5 {keyInput=""}}}
+    @Published var loginScreen = LoginScreen.checking
+    @Published var loginNotice = ""
+    var loginDevice: String?
+    var enrollment: LoginEnrollment?
+    var restoringDevice: String?
+    var loginDeadline = Date.distantPast
     var triedLogin=false
     var persistedAt=Date.distantPast
     var lastInspect=Date.distantPast
     var endObserver:NSObjectProtocol?
     var slotPending=false
-    @Published var device=""
     @Published var logged=false
-    @Published var status="等待 USB 网卡"
+    @Published var status="等待 F40"
     @Published var sms="登录后检查收件箱"
     @Published var inbox=Inbox()
     @Published var relayConfig=UserDefaults.standard.data(forKey:"F40.relay").flatMap{try? JSONDecoder().decode(RelayPreference.self,from:$0)}
     @Published var relayAddress=""
     @Published var relayMode=RelayMode.notice
     @Published var relayPanel=false
+    @Published var powerPanel=false
+    @Published private(set) var power=PowerWindow()
+    private var nextPowerCheck=Date.distantPast, lastUnplugged=Date.distantPast
     @Published var relaySending=false
     @Published var relayTested:String?
     @Published var relayNote=""
@@ -54,17 +80,24 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
     @Published var sets=[[Reading](),[Reading]()]
     @Published var run:Int?
     @Published var lastCheck=""
-    @Published var paused=false
+    @Published var paused=false {
+        didSet {
+            if paused { power.record(nil);nextPowerCheck = .distantPast;enrollment=nil;keyInput="" }
+        }
+    }
     var tickTimer:Timer?
     var next=Date.distantPast, lastSMS=Date.distantPast
     var generation=0
     var errors=0
     var appObserver:NSObjectProtocol?
-    override init(){
+    private static func makePortal() -> WKWebView {
         let config=WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.preferences.javaScriptCanOpenWindowsAutomatically=false
-        web=WKWebView(frame:.zero,configuration:config)
+        return WKWebView(frame:.zero,configuration:config)
+    }
+    override init(){
+        web=Self.makePortal()
         super.init()
         web.navigationDelegate=self
         UNUserNotificationCenter.current().delegate=self
@@ -81,53 +114,119 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
     }
     func webView(_ webView:WKWebView, decidePolicyFor action:WKNavigationAction,decisionHandler:@escaping(WKNavigationActionPolicy)->Void){
         guard let u=action.request.url else {decisionHandler(.cancel);return}
-        decisionHandler((u.scheme=="http" && u.host=="192.168.0.1" && (u.port ?? 80)==80 && !device.isEmpty) || u.absoluteString=="about:blank" ? .allow:.cancel)
+        decisionHandler((u.scheme=="http" && u.host=="192.168.0.1" && (u.port ?? 80)==80 && u.user==nil && u.password==nil && webView === web && currentDeviceID != nil) || u.absoluteString=="about:blank" ? .allow:.cancel)
     }
-    func reset(){
+    func reset(handoff:Bool=false){
+        clearLogin()
+        busy=false
         lab.stopAuto();flow=Stats();selectedSIM="";history=[];search="";keyInput="";confirmAction="";slotPending=false
         hotspot=nil;pendingMode=nil;changing=false;hotspotNote=""
-        relayWindow=RelayWindow()
+        if handoff {relayWindow.beginHandoff()} else {relayWindow=RelayWindow()}
         if relayConfig != nil {relayNote="已暂停，等待登录和首次收件箱刷新。"}
         generation+=1; logged=false;admin=true;show=false;inbox=Inbox();count=0;run=nil;latest=nil
         sms="等待管理页登录";lastCheck="";lastSMS = .distantPast;errors=0;next = .distantPast
     }
     func connect(){
-        reset()
-        guard let path=zteInterface() else { device="";status="请插入 F40，确认网段为 192.168.0.x";return }
-        device=path;lab.inspect(path);status="在下方的中兴管理页登录"
+        switchLink(to: F40Link.current(), automatic:false)
+    }
+    private func switchLink(to path:F40Link?, automatic:Bool){
+        let old = link
+        if logged || old == nil || old?.deviceID != path?.deviceID || automatic {triedLogin=false}
+        let keepWindow = automatic && relayConfig != nil
+            && (old == nil || old?.deviceID == relayConfig?.deviceID)
+            && (path == nil || path?.deviceID == relayConfig?.deviceID)
+        reset(handoff:keepWindow)
+        if old != nil {
+            // Discard the entire ephemeral WebKit session. An asynchronous cookie
+            // purge of a reused store could erase the next connection's login.
+            web.navigationDelegate=nil
+            web.stopLoading()
+            web.loadHTMLString("",baseURL:nil)
+            web=Self.makePortal()
+            web.navigationDelegate=self
+        }
+        link=path
+        pageRetries=0
+        retryAfter = .distantPast
+        if path?.usb == nil {checkPower("")}
+        if let old,old.deviceID != path?.deviceID {sets=[[],[]]}
+        guard let path else {
+            status="等待 F40 连接"
+            lab.inspect("")
+            return
+        }
+        lab.inspect(path.usb ?? "")
+        lastInspect=Date()
+        loadPortal()
+    }
+    private func loadPortal(){
+        guard currentDeviceID != nil else {return}
+        status = pageRetries == 0 ? "正在通过 "+connectionName+" 连接中兴管理页" : "等待 F40 启动，正在重新连接…"
+        loginDeadline=Date().addingTimeInterval(pageRetries == 0 ? 12 : min(30,12+Double(pageRetries)*3))
         web.load(URLRequest(url:baseURL,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:8))
     }
+    func retryUnloadedPage() -> Bool {
+        // Only retry opening a page that never became usable. Never replay a login.
+        guard loginScreen == .checking, !triedLogin, !logged, !device.isEmpty,
+              (web.url?.fragment ?? "").isEmpty || !ManagementLogin.isPortal(web.url) else{return false}
+        pageRetries+=1
+        loadPortal()
+        return true
+    }
     func closeSession(){
-        paused=true;reset();status="已停止读取";web.stopLoading()
-        web.loadHTMLString("",baseURL:nil)
-        web.configuration.websiteDataStore.removeData(ofTypes:WKWebsiteDataStore.allWebsiteDataTypes(),modifiedSince:.distantPast){}
+        paused=true
+        switchLink(to:nil,automatic:false)
+        status="已停止读取"
+    }
+    private func checkPower(_ path:String) {
+        let now=Date()
+        if path.isEmpty {
+            if power.latest != nil {power.record(nil)}
+            lastUnplugged=now;nextPowerCheck = .distantPast
+            return
+        }
+        guard now>=nextPowerCheck || path != device else{return}
+        nextPowerCheck=now.addingTimeInterval(5)
+        let reading=PortPower.read(path).flatMap { $0.date >= lastUnplugged ? $0 : nil }
+        if reading != power.latest {power.record(reading)}
     }
     func tick(){
         if paused {lab.stopAuto();return}
-        let path=zteInterface() ?? ""
-        if path != device {
-            if path.isEmpty {
-                closeSession();device="";triedLogin=false;paused=false;status="已拔出，等待重新连接";sets=[[],[]]
-            }else{connect()}
+        let observed=F40Link.current()
+        checkPower(observed?.usb ?? "")
+        if let observed, observed.sameSession(as:link) {
+            if observed != link {link=observed}
+        } else if observed != nil || link != nil {
+            switchLink(to:observed,automatic:true)
             return
         }
-        if Date().timeIntervalSince(lastInspect)>12 {lab.inspect(device);lastInspect=Date()}
-        if logged {lab.tick()}
+        guard let link else {return}
+        if Date().timeIntervalSince(lastInspect)>12 {lab.inspect(link.usb ?? "");lastInspect=Date()}
+        checkLoginTimeout()
+        if logged && !wifiOnly {lab.tick()}
         guard !device.isEmpty,!changing,!busy,Date()>=next else{return}
         if web.isLoading || web.url?.host != baseURL.host {return}
         let route=web.url?.fragment ?? ""
         guard !route.isEmpty, route != "login", !route.contains("wizard") else {
-            if logged {reset();status="会话已结束，请重新登录"}
+            if logged {
+                let recover = !admin && !lastCheck.isEmpty && Date() >= retryAfter
+                reset(handoff:recover)
+                if recover {triedLogin=false; retryAfter=Date().addingTimeInterval(60)}
+                status="管理页会话已结束"
+            }
             if route=="login" {tryLogin()}
             return
         }
         if !logged {
-            logged=true;triedLogin=true;admin=false;status="正在读取设备状态";busy=true
+            keyInput="";keyNote="";logged=true;triedLogin=true;admin=false;status="正在读取设备状态";busy=true
             let id=generation
             Task {
                 try? await Task.sleep(nanoseconds:480_000_000)
-                await captureSlot(id);busy=false
-                if generation==id {checkHotspot()}
+                guard generation==id else{return}
+                await captureSlot(id)
+                guard generation==id else{return}
+                busy=false
+                checkHotspot()
             }
             return
         }
@@ -135,12 +234,13 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
         let gen=generation
         Task {
             await refresh(gen)
+            guard generation==gen else{return}
             busy=false
             next=Date().addingTimeInterval(run != nil ? 2 : (errors>0 ? 15 : 3))
         }
     }
     func get(_ query:String) async ->ObjectMap? {
-        guard !paused,logged,web.url?.host==baseURL.host,zteInterface()==device else{return nil}
+        guard !paused,logged,web.url?.host==baseURL.host,currentDeviceID != nil else{return nil}
         let js="""
         if(location.origin!=='http://192.168.0.1' || location.hash==='#login')return null;
         const c=new AbortController(),t=setTimeout(()=>c.abort(),5000);
@@ -161,21 +261,24 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
     func refresh(_ gen:Int) async {
         let state=await get("cmd=network_type,ppp_status,wan_active_band,nr5g_action_band,Z5g_rsrp,Z5g_rsrq,Z5g_SINR,lte_rsrp,lte_snr,lte_rsrq,sms_unread_num&multi_data=1")
         guard generation==gen else{return}
+        // The SIM and inbox may be available before cellular registration after a reboot.
+        let extra=await get(Stats.query)
+        guard generation==gen else{return}
+        if web.url?.fragment=="home" {await captureSlot(gen)}
+        guard generation==gen else{return}
+        let value=Stats(extra ?? [:])
+        updateFlow(value)
         if let state,Reading(state).rsrp != nil {
-            let extra=await get(Stats.query)
-            guard generation==gen else{return}
             let r=Reading(state)
-            if web.url?.fragment=="home" {await captureSlot(gen)}
+            await appendSample(r,value)
             guard generation==gen else{return}
-            await appendSample(r,extra)
-            guard generation==gen else{return}
-            latest=r;status="USB 已连接 · "+r.band
+            latest=r;status=connectionName+" 已连接 · "+r.band
             if let i=run,r.sinr != nil {
                 if let prev=sets[i].last,prev.band != r.band {sets[i]=[]}
                 sets[i].append(r)
                 if sets[i].count>=12 {run=nil}
             }
-        } else {latest=nil;flow=Stats();run=nil;status="暂未读取到信号参数，请检查登录状态"}
+        } else {latest=nil;run=nil;status=connectionName+" · 等待蜂窝信号"}
         if Date().timeIntervalSince(lastSMS)<9{return}
         lastSMS=Date()
         var success=[String](),added=0
@@ -192,9 +295,21 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
         }
         if success.isEmpty {
             errors+=1;sms="未获得短信列表 · 请检查登录或固件支持"
-            if errors>=3 {status="读取暂停，请点重新连接";paused=true;show=false;run=nil}
+            if errors>=3 {
+                // Allow an already validated modem to reboot without latching the
+                // user-controlled Stop state. Unverified credentials stay paused.
+                if !admin, !lastCheck.isEmpty, Date() >= retryAfter, let link, currentDeviceID != nil {
+                    switchLink(to:link,automatic:true)
+                    retryAfter=Date().addingTimeInterval(60)
+                } else {
+                    status="等待管理页恢复，可点重新连接"
+                    show=false;run=nil
+                }
+            }
             return
         }
+        guard currentDeviceID != nil else{return}
+        finishEnrollment()
         errors=0
         lastCheck=Date().formatted(date:.omitted,time:.standard)
         sms=success.joined(separator:" + ")+" · 最近收信 \(inbox.list.count) 条"+(success.count<2 ? "（仅一个存储区可读）":"")
@@ -255,13 +370,15 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
         }
         book.budget=n;book.warned="";persist();budgetStatus="已保存到本机"
     }
-    func appendSample(_ r:Reading,_ extra:ObjectMap?) async {
-        let value=Stats(extra ?? [:]);let now=Date()
+    private func updateFlow(_ value:Stats) {
         if !flow.slot.isEmpty && !value.slot.isEmpty && flow.slot != value.slot {
             relayWindow=RelayWindow()
             inbox=Inbox();count=0;show=false;search="";selectedSIM="卡槽已变更";history=[]
         }
         flow=value
+    }
+    func appendSample(_ r:Reading,_ value:Stats) async {
+        let now=Date()
         history.append(Sample(date:now,reading:r,flow:value))
         if history.count>240 {history.removeFirst(history.count-240)}
         if value.cumulative != nil {
@@ -287,6 +404,6 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
         return power >= -85 ? 4 : (power >= -95 ? 3:(power >= -105 ? 2:1))
     }
     func cleanup(){
-        lab.stopAuto(); persist()
+        enrollment=nil;keyInput="";lab.stopAuto(); persist()
     }
 }

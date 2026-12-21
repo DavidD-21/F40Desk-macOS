@@ -64,8 +64,9 @@ enum HotspotPage {
 @MainActor extension Desk {
     var canControl:Bool {logged && !paused && !device.isEmpty && !admin && !changing}
     func portalCommand(_ command:String, mode:Hotspot?=nil, expected:Hotspot?=nil, gen:Int) async ->String {
-        guard gen==generation, logged, !paused, zteInterface()==device,
+        guard gen==generation, logged, !paused, currentDeviceID != nil,
               web.url?.host=="192.168.0.1", !web.isLoading else {return "unavailable"}
+        guard !wifiOnly || (command != "apply" && command != "select") else {return "unavailable"}
         let args=["action":command,"mode":mode?.rawValue ?? "","expected":expected?.rawValue ?? ""]
         return await withCheckedContinuation { continuation in
             web.callAsyncJavaScript(HotspotPage.script,arguments:args,in:nil,in:.defaultClient){ res in
@@ -92,7 +93,7 @@ enum HotspotPage {
     }
 
     func checkHotspot(_ target:Hotspot?=nil) {
-        guard canControl, target==nil || (hotspot != nil && target != hotspot) else{return}
+        guard canControl, target==nil || (!wifiOnly && hotspot != nil && target != hotspot) else{return}
         let gen=generation, previous=hotspot
         changing=true;show=false
         hotspotNote=target==nil ? "正在读取设备设置…" : "正在核对热点状态…"
@@ -175,7 +176,7 @@ struct HotspotControls:View {
                                 .frame(minWidth:64).padding(.horizontal,8).padding(.vertical,6)
                                 .background(d.hotspot==mode ? Color.accentColor.opacity(0.20):Color.clear,in:RoundedRectangle(cornerRadius:7))
                         }.buttonStyle(.plain)
-                         .disabled(!d.canControl || d.hotspot==nil)
+                         .disabled(d.wifiOnly || !d.canControl || d.hotspot==nil)
                          .accessibilityValue(d.hotspot==mode ? "已选中":"未选中")
                          .help("切换 F40 热点至"+mode.title+"，无线客户端可能断开")
                     }
@@ -183,7 +184,7 @@ struct HotspotControls:View {
                 Button {d.checkHotspot()} label:{Image(systemName:"arrow.clockwise")}
                   .disabled(!d.canControl).help("重新读取 F40 热点状态").accessibilityLabel("刷新热点状态")
             }
-            HStack {Text(d.hotspotNote.isEmpty ? "仅控制 F40 热点，切换时已接入的设备可能断线。":d.hotspotNote); Spacer(); Text("设备温度  "+fmt(d.flow.temp)+" °C")}
+            HStack {Text(d.wifiOnly ? "正通过此热点连接，切换频段或关闭热点请先接入 USB。" : (d.hotspotNote.isEmpty ? "仅控制 F40 热点，切换时已接入的设备可能断线。":d.hotspotNote)); Spacer(); Text("设备温度  "+fmt(d.flow.temp)+" °C")}
                 .font(.caption).foregroundStyle(.secondary)
         }
     }

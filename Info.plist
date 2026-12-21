@@ -6,9 +6,9 @@
 <key>CFBundleExecutable</key><string>F40Desk</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>2.2.0</string>
-<key>CFBundleVersion</key><string>7</string>
+<key>CFBundleShortVersionString</key><string>2.5.0</string>
+<key>CFBundleVersion</key><string>13</string>
 <key>NSAppleEventsUsageDescription</key><string>经你选择，通过“信息”向本人的 iMessage 邮箱发送测试信息或新短信副本。</string>
-<key>NSLocalNetworkUsageDescription</key><string>连接 USB 中兴 F40 的 192.168.0.1 管理页，读取短信、信号和控制设备热点。</string>
+<key>NSLocalNetworkUsageDescription</key><string>通过 USB 或已配对的 Wi-Fi 连接中兴 F40 的 192.168.0.1 管理页，读取短信、信号和控制设备热点。</string>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/><key>NSExceptionDomains</key><dict><key>192.168.0.1</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict></dict></dict>
 </dict></plist>

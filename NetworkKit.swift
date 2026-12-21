@@ -107,7 +107,7 @@ enum Priority {
             if dev==name {cell=id}
             if SCNetworkInterfaceGetInterfaceType(iface) as String? == kSCNetworkInterfaceTypeIEEE80211 as String {wifi=id;wifiName=dev}
         }
-        if cell.isEmpty || wifi.isEmpty{return nil}
+        if cell.isEmpty || wifi.isEmpty || cell == wifi {return nil}
         return (ServicePair(wifi:wifi,cell:cell),wifiName)
     }
     static func inspect(_ name:String)->(String,Bool)?{
@@ -197,6 +197,7 @@ enum Priority {
             if auto {stopAuto()}
             cell=dev;session+=1;transfer="尚未测速";outcome="尚未探测"
         }
+        guard !dev.isEmpty else {wifi="";cellFirst=false;label="未连接 USB";return}
         if let (w,f)=Priority.inspect(dev) {
             wifi=w;cellFirst=f;label=f ? "F40 优先":"Wi-Fi 优先"
         }else{wifi="";label="服务顺序未知"}

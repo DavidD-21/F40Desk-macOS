@@ -105,6 +105,9 @@ struct Panel: View {
         }
       }
       Spacer()
+      Button { d.show=false; d.powerPanel=true } label: {
+        Label("续航估算", systemImage:"battery.75percent")
+      }.help("查看 USB 端口功耗和充电宝续航")
       Button { d.relayPanel=true } label: {
         Label(d.relayConfig == nil ? "转到 iPhone":"转发已开",systemImage:"iphone")
       }.help(d.relayNote.isEmpty ? "通过 iMessage 转发新短信" : d.relayNote)
@@ -136,16 +139,23 @@ struct Panel: View {
       header
       if !active {
         Spacer()
-        Image(systemName: d.paused ? "pause.circle" : "cable.connector").font(.system(size: 44))
+        Image(systemName: d.paused ? "pause.circle" : (d.pairedDeviceID == nil ? "cable.connector" : "wifi")).font(.system(size: 44))
           .foregroundStyle(Color.accentColor)
-        Text(d.paused ? "轮询已停止，可重新连接。" : "等待 F40 通过 USB 接入，默认地址为 192.168.0.1。").font(.headline)
+        Text(d.waitingText).font(.headline)
         if d.lab.hasBackup { Button("还原原顺序") { d.confirmAction = "还原原顺序" } }
         Spacer()
       } else if d.admin {
-        Text(d.pendingMode != nil ? d.hotspotNote : "中兴本地页面  ·  192.168.0.1     登录后可在设置中选择钥匙串自动登录。")
-          .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-        Portal(web: d.web).clipShape(RoundedRectangle(cornerRadius: 14))
+        LoginPanel(d:d)
       } else {
+        if !d.loginNotice.isEmpty {
+          HStack {
+            Image(systemName:"key").foregroundStyle(Color.accentColor)
+            Text(d.loginNotice).font(.callout)
+            Spacer()
+            Button { d.loginNotice = "" } label: { Image(systemName:"xmark.circle") }
+              .buttonStyle(.plain).accessibilityLabel("关闭登录提示")
+          }
+        }
         if d.selection == 1 {
           InboxPanel(d: d)
         } else {
@@ -186,6 +196,7 @@ struct Panel: View {
     .frame(minWidth: 838, minHeight: 605)
     .background(Ink.workspace(scheme))
     .accentColor(scheme == .dark ? Ink.mint : Ink.ocean)
+    .sheet(isPresented:$d.powerPanel){PowerSheet(d:d)}
     .sheet(isPresented:$d.relayPanel){RelayPanel(d:d)}
     .alert(
       d.confirmAction,
@@ -206,7 +217,7 @@ struct Panel: View {
     } message: { action in
       Text(
         action == "移除登录副本"
-          ? "仅移除 F40 Desk 新建的钥匙串副本，保留原密码条目。"
+          ? "删除 F40 Desk 在这台 Mac 上保存的管理密码，关闭自动登录。设备的管理密码保持不变。"
           : (action == "启动断网保护"
             ? "将定期检测阿里公共 DNS 站点、Apple 或 Cloudflare。Wi-Fi 故障时会调整 Mac 网络服务顺序并消耗 SIM 流量，恢复后尝试还原。若异常退出，请重新打开应用手动还原。"
             : "即将修改 Mac 网络服务顺序。现有连接可能重连，F40 优先时会使用 SIM 流量。不会修改 VPN 配置。"))
@@ -246,8 +257,14 @@ struct Tray: View {
       openWindow(id:"main")
       NSApp.activate(ignoringOtherApps:true)
       d.relayPanel=true
-    }
+    }.disabled(d.powerPanel)
     Text("↓ " + throughput(d.flow.down) + "    ↑ " + throughput(d.flow.up))
+    Button("续航估算" + (d.power.latest.map { String(format:"  ·  %.2f W",$0.watts) } ?? "") + "…") {
+      d.show=false
+      openWindow(id:"main")
+      NSApp.activate(ignoringOtherApps:true)
+      d.powerPanel=true
+    }.disabled(d.relayPanel)
     ForEach([0, 1, 3], id: \.self) { i in
       Button(i == 0 ? "打开概览" : (i == 1 ? "短信收件箱" : "网络工具")) {
         d.selection = i
@@ -265,7 +282,7 @@ struct Tray: View {
         } label: {
           Label(mode.title, systemImage: d.hotspot == mode ? "checkmark" : "wifi")
         }
-        .disabled(!d.canControl || d.hotspot == nil || d.hotspot == mode)
+        .disabled(d.wifiOnly || !d.canControl || d.hotspot == nil || d.hotspot == mode)
       }
       Divider()
       Button("刷新热点状态") { d.checkHotspot() }.disabled(!d.canControl)

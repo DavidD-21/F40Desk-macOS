@@ -94,10 +94,12 @@ struct Rail: View {
       ForEach(3...5, id: \.self) { i in item(i) }
       Spacer()
       VStack(alignment: .leading, spacing: 8) {
-        Label("USB 已连接", systemImage: "cable.connector").font(.callout.weight(.semibold))
+        Label(d.connectionName, systemImage: d.wifiOnly ? "wifi" : "cable.connector")
+          .font(.callout.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
           .foregroundStyle(Ink.mint)
-        Text("F40   /   " + d.device).font(.system(size: 11, design: .monospaced)).foregroundStyle(
-          Color.white.opacity(0.62))
+        Text(d.wifiOnly ? "已配对 · " + d.device : ("F40 / " + d.device + (d.power.latest.map { String(format:" · %.2f W",$0.watts) } ?? "")))
+          .font(.system(size: 11, design: .monospaced)).foregroundStyle(Color.white.opacity(0.72))
+          .help(d.wifiOnly ? "管理页通过 Wi-Fi 连接，USB 功耗读取已停止" : "最近一次 USB 端口读数，详见「续航估算」")
       }.padding(.leading, 12)
     }.padding(.horizontal, 13).padding(.vertical, 24).frame(width: 178)
       .background(

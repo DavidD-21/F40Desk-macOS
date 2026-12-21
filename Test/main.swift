@@ -1,5 +1,5 @@
 import Foundation
-print("USB:",zteInterface() ?? "absent")
+print("Management:", F40Link.current()?.label ?? "offline", "dedicated USB:",zteInterface() ?? "not selected")
 let original="你好，测试 🚲"
 let b64=Data(original.utf8).base64EncodedString()
 precondition(bodyText(b64)==original)
@@ -155,3 +155,178 @@ precondition(!RelayPreference.testApplies(testedMailbox, to: "other@example.inva
 precondition(!RelayPreference.testApplies(testedMailbox, to: ""))
 precondition(!RelayPreference.testApplies(nil, to: ""))
 print("PASS relay confirmation remains bound to exactly the tested address")
+
+// Power-bank energy is specified on either the cell side or the 5 V output side.
+let bank = PowerBank(capacity: 20000)!
+precondition(abs(bank.usableWh - 62.9) < 0.0001)
+precondition(abs(bank.hours(watts: 1.5)! - 41.9333333) < 0.0001)
+precondition(abs(bank.hours(watts: 2.4, percent: 50)! - 13.1041667) < 0.0001)
+precondition(bank.hours(watts: 1, percent: 0) == 0)
+precondition(PowerBank(capacity: 12600, ratedAt5V: true, cellVolts: .nan, efficiency: 0)?.usableWh == 63)
+for x in [0, -1, Double.nan, .infinity] {
+    precondition(PowerBank(capacity: x) == nil && bank.hours(watts: x) == nil)
+    precondition(PowerBank(capacity: 20000, efficiency: x) == nil)
+}
+precondition(PowerBank(capacity: 20000, efficiency: 101) == nil)
+precondition(PowerBank(capacity: 20000, cellVolts: 5) == nil)
+precondition(bank.hours(watts: 2, percent: 101) == nil)
+print("PASS bank capacity, conversion losses, charge and invalid inputs")
+
+var transport: ObjectMap = ["Vendor ID":zteVendor, "Product ID":zteProduct, "Active":true,
+                           "ParentBuiltInPortNumber":2, "ParentBuiltInPortTypeDescription":"USB-C"]
+precondition(PortPower.directPort { transport[$0] } == 2)
+for (key, value) in ["Vendor ID":0x1234,"Product ID":0x9999,"Tunneled":true,
+                     "Active":false,"ParentBuiltInPortNumber":0,"ParentBuiltInPortTypeDescription":"USB-A"] as ObjectMap {
+    let other = transport.merging([key:value]) { _, new in new }
+    precondition(PortPower.directPort { other[$0] } == nil)
+}
+let output: ObjectMap = ["PortIndex":2, "AdapterVoltage":5210,"Current":232,"Watts":1211,
+                         "ConfiguredCurrent":3000, "AccumulatorErrorCount":0,
+                         "AccumulatedPower":100_000, "AccumulatorCount":100]
+func powerSample(_ seconds: Int, _ changes: ObjectMap = [:], connection: UInt64 = 1,
+                 extras: [ObjectMap] = [], age: Double = 0) -> PortPower? {
+    let date = now.addingTimeInterval(Double(seconds))
+    let row = output.merging(changes) { _, new in new }
+    let values: ObjectMap = ["UpdateTime":date.timeIntervalSince1970 - age, "PowerOutDetails":extras + [row]]
+    return PortPower(values, port:2, connection:connection, now:date)
+}
+let startPower = powerSample(0, extras:[["PortIndex":1,"Watts":9000]])!
+precondition(startPower.port == 2 && startPower.watts == 1.211 && startPower.volts == 5.21)
+precondition(powerSample(0, ["PortIndex":1]) == nil)
+precondition(powerSample(0, extras:[output]) == nil)
+precondition(powerSample(0, age:121) == nil)
+precondition(powerSample(0, ["Watts":5000]) == nil)
+precondition(powerSample(0, ["Current":0]) == nil)
+precondition(powerSample(0, ["AdapterVoltage":9000]) == nil)
+precondition(abs(powerSample(0, ["Watts":NSNull()])!.watts - 1.20872) < 0.00001)
+print("PASS direct port matching, competing outputs, timestamps and electrical units")
+
+var window = PowerWindow()
+window.record(startPower)
+window.record(startPower)
+precondition(window.estimateWatts == 1.211 && window.average == nil && window.duration == 0)
+let minute = powerSample(60, ["AccumulatedPower":190_000, "AccumulatorCount":160])!
+window.record(minute)
+precondition(window.average == 1.5 && window.duration == 60)
+window.record(powerSample(90, ["AccumulatedPower":250_000, "AccumulatorCount":190]))
+precondition(abs(window.average! - 1.66666667) < 0.00001)
+window.record(nil)
+precondition(window.latest == nil && window.average == nil && window.estimateWatts == window.lastAverage?.watts)
+for invalid in [powerSample(120,connection:2), powerSample(120), powerSample(300,["AccumulatedPower":300_000,"AccumulatorCount":220]),
+                powerSample(120,["AccumulatedPower":250_000,"AccumulatorCount":220,"AccumulatorErrorCount":1]),
+                powerSample(120,["AccumulatedPower":250_000,"AccumulatorCount":160])] {
+    window = PowerWindow()
+    window.record(minute)
+    window.record(invalid)
+    precondition(window.average == nil && window.latest != nil)
+}
+window = PowerWindow()
+for k in 0...12 {
+    window.record(powerSample(k*60, ["AccumulatedPower":100_000 + k*90_000, "AccumulatorCount":100 + k*60]))
+}
+precondition(window.duration == 600 && window.average == 1.5)
+print("PASS timer duplicates, weighted counter deltas, unplug, reset, gaps and 10-minute window")
+
+// Local login policy, binding and expiry fixtures. No live Keychain or credentials.
+let portal = URL(string:"http://192.168.0.1/index.html#login")!
+let home = URL(string:"http://192.168.0.1/index.html#home")!
+let heading = "RedCap Mobile Hotspot"
+precondition(ManagementLogin.isLogin(portal,title:heading))
+for path in ["http://192.168.0.10/index.html#login", "http://192.168.0.1:8080/index.html#login",
+             "http://other@192.168.0.1/index.html#login","http://192.168.0.1/else#login",
+             "http://192.168.0.1/index.html#home"] {
+    precondition(!ManagementLogin.isLogin(URL(string:path),title:heading))
+}
+precondition(!ManagementLogin.isLogin(portal,title:"other brand"))
+precondition(ManagementLogin.mayRestore(device:"a",saved:"a",paused:nil,tried:false))
+precondition(!ManagementLogin.mayRestore(device:"a",saved:"a",paused:nil,tried:true))
+precondition(!ManagementLogin.mayRestore(device:"b",saved:"a",paused:nil,tried:false))
+precondition(!ManagementLogin.mayRestore(device:"a",saved:nil,paused:nil,tried:false))
+precondition(!ManagementLogin.mayRestore(device:"a",saved:"a",paused:"a",tried:false))
+precondition(ManagementLogin.mayRestore(device:"a",saved:"a",paused:"b",tried:false))
+let proposal=LoginEnrollment(device:"a",generation:42,password:"offline-only",now:now)
+precondition(proposal.verifiedPassword(device:"a",generation:42,url:home,now:now)=="offline-only")
+precondition(proposal.verifiedPassword(device:"a",generation:43,url:home,now:now)==nil)
+precondition(proposal.verifiedPassword(device:"b",generation:42,url:home,now:now)==nil)
+precondition(proposal.verifiedPassword(device:"a",generation:42,url:portal,now:now)==nil)
+precondition(proposal.verifiedPassword(device:"a",generation:42,url:home,now:now.addingTimeInterval(30))==nil)
+print("PASS local login, portal checks, device binding, single attempt and expiry")
+func localIP(_ name:String, _ mac:String="02:00:00:00:00:01") -> ObjectMap {
+    ["InterfaceName":name, "ConfirmedInterfaceName":name, "Router":"192.168.0.1",
+     "ARPResolvedHardwareAddress":mac, "NetworkSignature":"IPv4.Router=192.168.0.1;IPv4.RouterHardwareAddress="+mac]
+}
+let usbIP = localIP("u"), wirelessIP = localIP("w")
+func accepts(_ records:[ObjectMap]) -> Bool { sameManagementGateway(usb:"u",wifi:"w",services:records) }
+precondition(accepts([usbIP,wirelessIP]))
+precondition(!accepts([usbIP,localIP("w","02:00:00:00:00:02")]))
+precondition(!accepts([usbIP]) && !accepts([usbIP,wirelessIP,wirelessIP]))
+for field in ["NetworkSignature","ConfirmedInterfaceName","Router","ARPResolvedHardwareAddress"] {
+    var missing = wirelessIP
+    missing[field] = nil
+    precondition(!accepts([usbIP,missing]))
+}
+precondition(!accepts([localIP("u","00:00:00:00:00:00"),localIP("w","00:00:00:00:00:00")]))
+print("PASS matched, mismatched, ambiguous and unconfirmed Wi-Fi/USB gateways")
+
+// Simulated transport changes. Isolate preferences from F40Desk and the Keychain.
+func checkHotspotHandoff() {
+    let domain="local.f40desk.offline."+UUID().uuidString
+    let defaults=UserDefaults(suiteName:domain)!
+    defer {defaults.removePersistentDomain(forName:domain)}
+    let usb=F40Network(names:["u"],wireless:[],usbIDs:["u":"fixture"],services:[usbIP],route:"u")
+    let dual=F40Network(names:["u","w"],wireless:["w"],usbIDs:["u":"fixture"],
+                        services:[usbIP,wirelessIP],route:"w")
+    let wireless=F40Network(names:["w"],wireless:["w"],usbIDs:[:],services:[wirelessIP],route:"w")
+    let cable=usb.resolve(pair:nil)!
+    precondition(!cable.wirelessOnly && cable.usb=="u")
+    precondition(!HotspotPair.enroll(cable,defaults:defaults))
+    defaults.set("fixture",forKey:"F40.trusted")
+    defaults.set("fixture",forKey:"F40.pausedLogin")
+    precondition(!HotspotPair.enroll(cable,defaults:defaults))
+    defaults.removeObject(forKey:"F40.pausedLogin")
+    precondition(wireless.resolve(pair:nil)==nil && HotspotPair.enroll(cable,defaults:defaults))
+    let savedPair=HotspotPair.load(defaults)!
+    let both=dual.resolve(pair:savedPair)!
+    let wifi=wireless.resolve(pair:savedPair)!
+    precondition(cable.sameSession(as:both) && !wifi.sameSession(as:cable))
+    precondition(wifi.wirelessOnly && wifi.usb==nil && wifi.deviceID==cable.deviceID)
+    precondition(wifi.interface=="w" && !HotspotPair.enroll(wifi,defaults:defaults))
+    for active in [cable,both,wifi,cable] {
+        precondition(ManagementLogin.mayRestore(device:active.deviceID,saved:"fixture",paused:nil,tried:false))
+        precondition(pref.matches(active.deviceID,"slot:0"))
+        precondition(!pref.matches(active.deviceID,"slot:1"))
+    }
+    defaults.set("other",forKey:"F40.trusted")
+    precondition(HotspotPair.load(defaults)==nil)
+    defaults.removeObject(forKey:"F40.trusted")
+    precondition(HotspotPair.load(defaults)==nil)
+    let stranger=localIP("w","02:00:00:00:00:ff")
+    var badARP=wirelessIP
+    badARP["ARPResolvedIPAddress"]="192.168.0.254"
+    for states in [[stranger], [badARP], [], [wirelessIP,wirelessIP]] {
+        precondition(F40Network(names:["w"],wireless:["w"],usbIDs:[:],
+                                services:states,route:"w").resolve(pair:savedPair)==nil)
+    }
+    precondition(F40Network(names:["u","w"],wireless:["w"],usbIDs:["u":"fixture"],
+                            services:[usbIP,stranger],route:"u").resolve(pair:savedPair)==nil)
+    for net in [
+        F40Network(names:["w"],wireless:["w"],usbIDs:[:],services:[wirelessIP],route:"other"),
+        F40Network(names:["w"],wireless:[],usbIDs:[:],services:[wirelessIP],route:"w"),
+        F40Network(names:["w","v"],wireless:["w"],usbIDs:[:],services:[wirelessIP],route:"w"),
+        F40Network(names:["w","u","v"],wireless:["w"],usbIDs:["u":"fixture"],services:[usbIP,wirelessIP],route:"w"),
+        F40Network(names:["w"],wireless:["w"],usbIDs:["w":"fixture"],services:[wirelessIP],route:"w")
+    ] { precondition(net.resolve(pair:savedPair)==nil) }
+    print("PASS USB -> dual -> Wi-Fi -> USB, device and slot preserved, untrusted/ambiguous paths refused")
+}
+checkHotspotHandoff()
+var handoff=RelayWindow()
+precondition(handoff.receive([1:[historical],0:[]],now:now).isEmpty)
+handoff.beginHandoff()
+handoff.beginHandoff()
+precondition(handoff.receive([1:[historical,incoming],0:[mirror]],now:now.addingTimeInterval(40)).count==1)
+handoff.beginHandoff()
+precondition(handoff.receive([0:[mirror],1:[incoming,historical]],now:now.addingTimeInterval(75)).isEmpty)
+handoff.beginHandoff()
+let late=relayLetter("1-99","26,12,10,09,15,00")
+precondition(handoff.receive([1:[late]],now:now.addingTimeInterval(260)).isEmpty)
+print("PASS short handoff relays new items once, mirrors and long-disconnect backlog suppressed")

@@ -86,7 +86,21 @@ struct RelayWindow {
     }
     return normalized
   }
-  mutating func receive(_ snapshots: [Int: [Letter]]) -> [Letter] {
+  private var observedAt: Date?
+  private var resuming = false
+
+  mutating func beginHandoff() { resuming = true }
+
+  mutating func receive(_ snapshots: [Int: [Letter]], now: Date = Date()) -> [Letter] {
+    // Across a short USB/Wi-Fi transition keep only the fingerprints, never
+    // the message body. A cold start or a long absence re-establishes baselines.
+    if resuming {
+      if let last = observedAt, !(0...180).contains(now.timeIntervalSince(last)) {
+        self = RelayWindow()
+      }
+      resuming = false
+    }
+    observedAt = now
     var output = [Letter]()
     for store in snapshots.keys.sorted() {
       let first = stores.insert(store).inserted

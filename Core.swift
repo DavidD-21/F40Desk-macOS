@@ -1,30 +1,28 @@
 import Foundation
 import Darwin
 import IOKit
+import SystemConfiguration
 
-// Only allow the local web UI when the directly connected subnet belongs
-// to a ZTE USB Ethernet interface. Refuse a competing Wi-Fi subnet.
+let zteVendor = 0x19d2, zteProduct = 0x1405
+
+// Network measurements and service priority changes still require a dedicated USB network.
 func zteInterface() -> String? {
-    var head: UnsafeMutablePointer<ifaddrs>?
-    guard getifaddrs(&head) == 0, let start = head else { return nil }
-    defer { freeifaddrs(head) }
-    var names = Set<String>()
-    var it: UnsafeMutablePointer<ifaddrs>? = start
-    while let e = it {
-        defer { it = e.pointee.ifa_next }
-        guard let a = e.pointee.ifa_addr, a.pointee.sa_family == AF_INET,
-              e.pointee.ifa_flags & UInt32(IFF_UP) != 0 else { continue }
-        let addr = a.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian:$0.pointee.sin_addr.s_addr) }
-        if addr >> 8 == 0xc0a800 { names.insert(String(cString:e.pointee.ifa_name)) }
-    }
-    guard names.count == 1, let name = names.first,
-          let match = IOBSDNameMatching(kIOMainPortDefault, 0, name) else { return nil }
+    let names = F40Network.localAddresses().keys
+    guard names.count == 1, let name = names.first else { return nil }
+    return withZTEDevice(name, physical: true) { _ in name }
+}
+
+// The management page can match a USB interface. Port metering needs the physical device.
+func withZTEDevice<T>(_ name:String, physical:Bool = false, _ body:(io_registry_entry_t) -> T?) -> T? {
+    guard let match = IOBSDNameMatching(kIOMainPortDefault, 0, name) else { return nil }
     var obj = IOServiceGetMatchingService(kIOMainPortDefault, match)
     while obj != 0 {
         let vendor = IORegistryEntryCreateCFProperty(obj,"idVendor" as CFString,kCFAllocatorDefault,0)?.takeRetainedValue() as? NSNumber
         let product = IORegistryEntryCreateCFProperty(obj,"idProduct" as CFString,kCFAllocatorDefault,0)?.takeRetainedValue() as? NSNumber
-        if vendor?.intValue == 0x19d2 && product?.intValue == 0x1405 {
-            IOObjectRelease(obj); return name
+        if vendor?.intValue == zteVendor && product?.intValue == zteProduct,
+           !physical || IOObjectConformsTo(obj, "IOUSBHostDevice") != 0 {
+            defer { IOObjectRelease(obj) }
+            return body(obj)
         }
         var parent:io_registry_entry_t = 0
         IORegistryEntryGetParentEntry(obj,kIOServicePlane,&parent)

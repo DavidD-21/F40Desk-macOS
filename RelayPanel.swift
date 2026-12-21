@@ -7,8 +7,8 @@ import SwiftUI
     return ""
   }
   func relayIdentity() -> String? {
-    guard !paused, logged, !device.isEmpty, zteInterface() == device else { return nil }
-    return Vault.identity(device)
+    guard !paused, logged else { return nil }
+    return currentDeviceID
   }
   func checkRelayAccess() {
     guard !relaySending else { return }
@@ -72,22 +72,33 @@ import SwiftUI
   }
   func processRelay(_ snapshots: [Int: [Letter]]) async {
     guard let config = relayConfig, !relaySending else { return }
-    guard config.matches(relayIdentity(), relaySlot) else {
-      relayWindow = RelayWindow()
-      relayNote = "已暂停，等待原 USB 网卡与卡槽。"
+    guard let id = relayIdentity(), !relaySlot.isEmpty else {
+      relayWindow.beginHandoff()
+      relayNote = "已暂停，等待核对 F40 和卡槽。"
       return
     }
-    let items = relayWindow.receive(snapshots)
+    guard config.matches(id, relaySlot) else {
+      relayWindow = RelayWindow()
+      relayNote = "已暂停，等待已配对的 F40 与原卡槽。"
+      return
+    }
+    // Commit new fingerprints only once this session is still eligible to send.
+    var updated = relayWindow
+    let items = updated.receive(snapshots)
     if relayNote.isEmpty || relayNote.hasPrefix("已暂停") {
       relayNote = "正在监听新短信。"
     }
-    guard let text = config.mode.message(items) else { return }
+    guard let text = config.mode.message(items) else {
+      relayWindow = updated
+      return
+    }
     relaySending = true
     defer { relaySending = false }
     let session = generation
     let permissionError = await MessagesBridge.prepare(ask: false)
     guard session == generation, relayConfig == config, config.matches(relayIdentity(), relaySlot)
     else { return }
+    relayWindow = updated
     if let problem = permissionError ?? MessagesBridge.submit(to: config.destination, body: text) {
       disableRelay()
       relayNote = "转发已关闭。" + problem + " 未自动重发，请在本机收件箱核对。"
@@ -174,7 +185,7 @@ struct RelayPanel: View {
       if !d.relayNote.isEmpty {
         Text(d.relayNote).foregroundStyle(.primary).font(.callout.weight(.medium))
       }
-      Text("开启后在本机保存邮箱和设置，按 USB 网卡与卡槽匹配。换实体卡前请关闭。睡眠或断开期间不保证收信，重连不补发历史。请勿在副本对话中回复原发件人。")
+      Text("开启后在本机保存邮箱和设置，按 F40 和卡槽匹配。换实体卡前请关闭。短时切换连接会保留去重记录，重启应用不补发历史。请勿在副本对话中回复原发件人。")
         .font(.caption).foregroundStyle(.secondary)
     }.fixedSize(horizontal: false, vertical: true).padding(22).frame(width: 510)
   }

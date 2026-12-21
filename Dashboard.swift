@@ -109,7 +109,7 @@ struct Overview: View {
           Button {
             d.selection = 3
           } label: {
-            Label(lab.label, systemImage: lab.cellFirst ? "cable.connector" : "wifi")
+            Label(d.wifiOnly ? "Wi-Fi 已连接" : lab.label, systemImage: d.wifiOnly || !lab.cellFirst ? "wifi" : "cable.connector")
           }
           Button {
             d.gotoDevice("network_info")
@@ -273,6 +273,13 @@ struct ToolsPanel: View {
   @ObservedObject var d: Desk
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
+      if d.wifiOnly {
+        Tile {
+          SectionLabel("已通过 F40 热点连接", "wifi")
+          Text("自动登录和短信监听可通过 Wi-Fi 运行。双网探测、独立 USB 测速、优先级和断网保护需接入 USB 网卡。")
+            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+      } else {
       Tile {
         HStack {
           SectionLabel("链路测试", "speedometer")
@@ -321,6 +328,7 @@ struct ToolsPanel: View {
           .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         if !lab.note.isEmpty { Text(lab.note).foregroundStyle(.teal) }
       }
+      }
       if !lab.timeline.isEmpty {
         Tile {
           ForEach(Array(lab.timeline.prefix(4).enumerated()), id: \.offset) { entry in
@@ -332,6 +340,7 @@ struct ToolsPanel: View {
   }
 }
 struct SettingsTab: View {
+  @State private var directInput = true
   @ObservedObject var d: Desk
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
@@ -351,19 +360,31 @@ struct SettingsTab: View {
       }
       Tile {
         SectionLabel("钥匙串自动登录", "key")
-        Text("按 USB 网卡硬件地址识别。每次插入最多尝试一次。仅在你信任此设备时保存，中兴本地管理页使用 HTTP。").foregroundStyle(.secondary)
+        if d.paired {
+          Label("Wi-Fi 已配对 · 接入 USB 或连接这台 F40 的热点后自动切换", systemImage: "wifi")
+            .font(.callout).foregroundStyle(.teal)
+        } else if !d.otherLoginSaved {
+          Text("通过 USB 登录并记住这台 F40，收件箱刷新后将自动配对 Wi-Fi。")
+            .font(.callout).foregroundStyle(.secondary)
+        }
+        Text("管理页使用本地 HTTP，请只在可信设备和网络上启用。移除登录信息也会解除 Wi-Fi 配对。").foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
         if d.remembered {
           HStack {
-            Text("已为指定设备启用")
+            Text(d.loginPaused ? "上次自动登录未确认成功，已暂停" : "已为指定设备启用")
             Spacer()
             Button("关闭并移除本应用副本") { d.confirmAction = "移除登录副本" }
           }
-        } else {
+        }
+        if !d.remembered || (d.loginPaused && !d.otherLoginSaved) {
+          Text("请填写刚刚在中兴原厂页验证过的管理密码，保存时不会再向设备提交。")
+            .font(.callout).foregroundStyle(.secondary)
           HStack {
-            SecureField("输入中兴后台管理密码", text: $d.keyInput)
-            Button("存入钥匙串并启用") { d.rememberLogin() }.disabled(d.keyInput.isEmpty)
+            ManagementPassword(text: $d.keyInput, placeholder: "输入中兴后台管理密码", direct: directInput)
+            Button(d.loginPaused ? "更新并恢复自动登录" : "存入钥匙串并启用") { d.rememberLogin() }
+              .disabled(d.keyInput.isEmpty || d.lastCheck.isEmpty)
           }
+          PasswordInputHint(count: d.keyInput.count, direct: $directInput)
         }
         if !d.keyNote.isEmpty { Text(d.keyNote) }
       }
