@@ -28,7 +28,7 @@ struct HotspotPair: Codable, Equatable {
   static func enroll(_ link: F40Link, defaults: UserDefaults = .standard) -> Bool {
     guard link.usb != nil, let gateway = link.gatewayID, !gateway.isEmpty,
       defaults.string(forKey: "F40.trusted") == link.deviceID,
-      defaults.string(forKey: "F40.pausedLogin") != link.deviceID
+      LoginRecovery.load(link.deviceID, defaults: defaults) == nil
     else { return false }
     let pair = Self(deviceID: link.deviceID, gatewayID: gateway)
     if let saved = load(defaults) { return saved == pair }

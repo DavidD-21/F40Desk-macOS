@@ -35,11 +35,17 @@ enum Vault {
 }
 @MainActor extension Desk {
   private var savedLoginID: String? { UserDefaults.standard.string(forKey: "F40.trusted") }
-  private var pausedLoginID: String? { UserDefaults.standard.string(forKey: "F40.pausedLogin") }
+  private var recovery: LoginRecovery? { savedLoginID.flatMap { LoginRecovery.load($0) } }
   var otherLoginSaved: Bool {
     savedLoginID.map { $0 != (loginDevice ?? link?.deviceID) } ?? false
   }
-  var loginPaused: Bool { remembered && savedLoginID == pausedLoginID }
+  var loginPaused: Bool { remembered && recovery != nil && restoringDevice == nil }
+  var loginSettingsStatus: String {
+    if let recovery, recovery.blocked { return recovery.explanation }
+    if restoringDevice != nil { return "正在确认本次自动登录" }
+    if recovery != nil { return "上次登录未确认，下次连接时会先核对剩余登录次数。" }
+    return "已为指定设备启用"
+  }
 
   private func loginIdentity() -> String? {
     guard !paused, !logged, !changing, !web.isLoading,
@@ -50,6 +56,8 @@ enum Vault {
 
   func clearLogin() {
     loginScreen = .checking
+    sessionConfirmed = false
+    loginProgress = "正在核对 F40 和登录页…"
     keyInput = ""
     keyNote = ""
     loginDevice = nil
@@ -86,11 +94,17 @@ enum Vault {
       self.enrollment = nil
       if logged { loginNotice = "登录验证超时，本次没有保存密码。" }
     }
-    guard !logged, Date() >= loginDeadline else { return }
+    guard !logged, !busy, !readingKeychain, Date() >= loginDeadline else { return }
     switch loginScreen {
     case .checking:
       if !retryUnloadedPage() { useOriginal("暂未识别登录表单，可使用原厂页面或重新连接。") }
-    case .filling, .submitting: useOriginal("登录超时，未保存密码。请先核对下方中兴页面的提示。")
+    case .filling, .submitting:
+      // A late navigation can already have left the form when the timer fires.
+      if ManagementLogin.isPortal(web.url), let route = web.url?.fragment,
+        !route.isEmpty, route != "login", !route.contains("wizard") { return }
+      if !retryInterruptedLogin() {
+        useOriginal("未收到登录确认，已停止本次尝试。请查看原厂页面的提示。")
+      }
     default: break
     }
   }
@@ -108,16 +122,119 @@ enum Vault {
       switch feedback {
       case "locked", "rejected", "returned":
         if feedback == "locked" {
+          if let id = self.loginDevice { self.recordRefusal(.locked, id: id) }
           self.useOriginal("设备限制了登录，请等原厂提示的时间结束后再试。")
         } else if feedback == "rejected" {
+          if let id = self.loginDevice { self.recordRefusal(.rejected, id: id) }
           self.useOriginal("中兴提示密码错误，已停止尝试。请核对管理密码和剩余次数。")
-        } else {
+        } else if self.restoringDevice == nil {
           self.useOriginal("设备返回登录页，本次未保存。请先核对管理密码和原厂提示。")
         }
       case "notice": self.useOriginal("请按原厂页面提示处理。本次未保存密码。")
       default: break
       }
     }
+  }
+
+  private func recordRefusal(_ reason: LoginRecovery.Reason, id: String) {
+    guard savedLoginID == id, reason == .locked || restoringDevice == id else { return }
+    LoginRecovery(device: id, reason: reason, attempts: 0, time: Date()).save()
+  }
+
+  private func inspectPortal(_ script: String) async -> String? {
+    await withCheckedContinuation { cont in
+      web.callAsyncJavaScript(script, arguments: ["password": NSNull()], in: nil, in: .defaultClient) { result in
+        cont.resume(returning: (try? result.get()) as? String)
+      }
+    }
+  }
+
+  // Query the official page's lock/attempt budget without submitting anything.
+  // A transport failure can retry this GET, never the login POST itself.
+  private func readyForCredential(_ id: String, gen: Int) async -> Bool {
+    let response = await get(LoginAllowance.query)
+    guard gen == generation, loginIdentity() == id, savedLoginID == id,
+      loginScreen == .checking || loginScreen == .unlocking else { return false }
+    switch LoginAllowance(response) {
+    case .full: return true
+    case .locked:
+      recordRefusal(.locked, id: id)
+      useOriginal("设备已限制登录，未提交密码。请等限制解除后再登录。")
+    case .limited:
+      useOriginal("设备剩余登录次数已减少，未自动提交。请先核对密码和原厂提示。")
+    case .unknown:
+      if response == nil {
+        loginScreen = .checking
+        triedLogin = false
+        loginProgress = "管理页暂时不可用，正在重新核对登录状态…"
+        next = Date().addingTimeInterval(4)
+        loginDeadline = next.addingTimeInterval(12)
+      } else {
+        useOriginal("无法确认设备的剩余登录次数，未自动提交。请查看原厂页面。")
+      }
+    }
+    return false
+  }
+
+  private func prepareRestore(_ id: String, gen: Int) async {
+    let form = await inspectPortal(ManagementLogin.script)
+    guard gen == generation, loginScreen == .checking, loginIdentity() == id else { return }
+    if form == "occupied" || form == "notice" {
+      useOriginal("请先处理原厂页已有的输入或提示，本次未自动提交。")
+      return
+    }
+    guard form == "ready" else { return }
+    loginDevice = id
+    let prior = LoginRecovery.load(id)
+    guard ManagementLogin.mayRestore(
+      device: id, saved: savedLoginID, paused: prior?.blocked == true ? id : nil, tried: triedLogin)
+    else {
+      if let prior, prior.blocked { useOriginal(prior.explanation) }
+      else { useOriginal() }
+      return
+    }
+    if let prior {
+      let delay = prior.remaining(at: Date())
+      if delay > 0 {
+        if prior.attempts >= 2 {
+          useOriginal("连续两次未收到登录确认，未再提交。请在几分钟后重新连接，或在下方手动登录。")
+        } else {
+          loginProgress = "连接已恢复，约 \(Int(ceil(delay))) 秒后重新核对登录状态。"
+          loginDeadline = Date().addingTimeInterval(delay + 12)
+        }
+        return
+      }
+    }
+    guard !readingKeychain else {
+      loginProgress = "正在等待上次钥匙串授权结束…"
+      loginDeadline = Date().addingTimeInterval(12)
+      return
+    }
+    guard await readyForCredential(id, gen: gen) else { return }
+    // The system prompt can outlive a page or a connection. Keep the UI
+    // responsive and discard the result if the user or network moved on.
+    loginScreen = .unlocking
+    loginProgress = "正在读取本机钥匙串，请留意 macOS 的授权提示。"
+    readingKeychain = true
+    let password = await Task.detached(priority: .userInitiated) { Vault.read(id) }.value
+    readingKeychain = false
+    guard gen == generation, loginScreen == .unlocking else { return }
+    guard let password, !password.isEmpty else {
+      useOriginal("无法读取本机钥匙串，未提交密码。请核对钥匙串权限后重新连接。")
+      return
+    }
+    guard loginIdentity() == id, savedLoginID == id, LoginRecovery.load(id) == prior else {
+      useOriginal("设备或登录状态已变化，未提交密码。")
+      return
+    }
+    guard await readyForCredential(id, gen: gen) else {
+      if gen == generation && loginScreen == .unlocking {
+        useOriginal("登录页已变化，未提交密码。请重新连接。")
+      }
+      return
+    }
+    loginScreen = .prompt
+    submitLogin(password, remember: false, restoring: true)
   }
 
   func tryLogin() {
@@ -128,35 +245,9 @@ enum Vault {
     guard loginScreen == .checking, let id = loginIdentity() else { return }
     let gen = generation
     busy = true
-    web.callAsyncJavaScript(
-      ManagementLogin.script, arguments: ["password": NSNull()],
-      in: nil, in: .defaultClient
-    ) { [weak self] result in
-      guard let self, gen == self.generation else { return }
-      self.busy = false
-      guard self.loginScreen == .checking, self.loginIdentity() == id
-      else { return }
-      let form = (try? result.get()) as? String
-      if form == "occupied" || form == "notice" {
-        self.useOriginal()
-        return
-      }
-      guard form == "ready" else { return }
-      self.loginDevice = id
-      guard ManagementLogin.mayRestore(
-        device: id, saved: self.savedLoginID, paused: self.pausedLoginID, tried: self.triedLogin)
-      else {
-        self.useOriginal(self.pausedLoginID == id
-          ? "上次自动登录未确认成功，已暂停。请在下方登录后，到设置中更新管理密码。" : "")
-        return
-      }
-      self.triedLogin = true
-      guard let password = Vault.read(id), !password.isEmpty else {
-        self.useOriginal("无法读取本机钥匙串。可以手动登录，或移除旧的登录信息。")
-        return
-      }
-      self.loginScreen = .prompt
-      self.submitLogin(password, remember: false, restoring: true)
+    Task {
+      defer { if generation == gen { busy = false } }
+      await prepareRestore(id, gen: gen)
     }
   }
 
@@ -173,11 +264,16 @@ enum Vault {
     keyInput = ""
     keyNote = ""
     loginScreen = .filling
+    loginProgress = "正在提交登录…"
     status = "正在登录中兴管理页"
     loginDeadline = Date().addingTimeInterval(12)
+    let prior = LoginRecovery.load(id)
     if restoring {
-      // A disconnect or quit between submission and confirmation must not cause a retry loop.
-      UserDefaults.standard.set(id, forKey: "F40.pausedLogin")
+      guard savedLoginID == id, prior?.blocked != true, (prior?.remaining(at: Date()) ?? 0) <= 0 else {
+        useOriginal("登录状态已变化，未提交密码。")
+        return
+      }
+      LoginRecovery.starting(id, previous: prior, now: Date()).save()
       restoringDevice = id
     }
     if remember {
@@ -189,7 +285,13 @@ enum Vault {
     ) { [weak self] result in
       guard let self, self.generation == gen, !self.logged, self.loginScreen == .filling
       else { return }
-      switch (try? result.get()) as? String {
+      let result = (try? result.get()) as? String
+      // These outcomes occur before the vendor button is clicked. They do not
+      // consume an attempt and must not leave a new interruption record.
+      if restoring, let result, ["foreign", "wait", "occupied", "notice", "empty", "length", "changed", "disabled"].contains(result) {
+        if let prior { prior.save() } else { LoginRecovery.clear() }
+      }
+      switch result {
       case "submitted":
         self.loginScreen = .submitting
         self.status = "已提交一次，等待中兴确认"
@@ -205,18 +307,22 @@ enum Vault {
     }
   }
 
-  // Called only after the normal signed-in inbox refresh succeeds, never on a URL change alone.
+  // Called only for a signed-in loginfo response or a verified inbox. Neither
+  // reaching #home nor finding a network signal proves authentication.
+  func confirmRestoration() {
+    guard logged, !paused, let id = currentDeviceID, ManagementLogin.isPortal(web.url),
+      let route = web.url?.fragment, !route.isEmpty, route != "login", !route.contains("wizard")
+    else { return }
+    sessionConfirmed = true
+    guard restoringDevice == id, savedLoginID == id, recovery?.blocked != true else { return }
+    restoringDevice = nil
+    LoginRecovery.clear()
+  }
+
+  // Saving a NEW password, pairing and SMS forwarding still require the inbox.
   func finishEnrollment() {
+    confirmRestoration()
     defer { pairHotspotIfReady() }
-    if let id = restoringDevice {
-      restoringDevice = nil
-      if logged, !paused, currentDeviceID == id,
-        savedLoginID == id, pausedLoginID == id, ManagementLogin.isPortal(web.url),
-        let route = web.url?.fragment, !route.isEmpty, route != "login", !route.contains("wizard")
-      {
-        UserDefaults.standard.removeObject(forKey: "F40.pausedLogin")
-      }
-    }
     guard let pending = enrollment else { return }
     enrollment = nil
     guard logged, !paused, let id = currentDeviceID,
@@ -234,7 +340,7 @@ enum Vault {
   private func storeLogin(_ id: String, _ password: String) -> String {
     guard Vault.put(id, password) else { return "钥匙串未授权，本次没有保存密码。" }
     UserDefaults.standard.set(id, forKey: "F40.trusted")
-    UserDefaults.standard.removeObject(forKey: "F40.pausedLogin")
+    LoginRecovery.clear()
     remembered = true
     return "已在这台 Mac 的钥匙串中记住登录，下次连接这台 F40 时会自动登录。"
   }
@@ -273,7 +379,7 @@ enum Vault {
     UserDefaults.standard.removeObject(forKey: HotspotPair.key)
     pairedDeviceID = nil
     keyInput = ""
-    UserDefaults.standard.removeObject(forKey: "F40.pausedLogin")
+    LoginRecovery.clear()
     remembered = false
     keyNote = "已停用，仅移除本应用保存的副本"
   }

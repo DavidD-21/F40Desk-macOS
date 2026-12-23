@@ -1,6 +1,6 @@
 # F40 Desk
 
-**macOS · SwiftUI · 2.5.0**　[MIT License](LICENSE)
+**macOS · SwiftUI · 2.5.1**　[MIT License](LICENSE)
 
 中兴 F40 RedCap 的原生 macOS 控制台。支持通过 USB 或已配对的 F40 热点查看蜂窝网络、收短信和转发到 iPhone。USB 直连时还可管理热点、读取端口功率并估算充电宝续航。
 
@@ -12,7 +12,7 @@
 
 ### 下载应用
 
-[下载 F40 Desk 2.5.0](https://github.com/DavidD-21/F40Desk-macOS/releases/download/v2.5.0/F40Desk-2.5.0-Mac-arm64.zip) 适用于 Apple Silicon Mac，最低系统版本为 macOS 27.3。压缩包内的应用使用本地临时签名，未经过 Apple 公证。[发布说明](https://github.com/DavidD-21/F40Desk-macOS/releases/tag/v2.5.0)中提供 SHA-256 校验值。
+[下载 F40 Desk 2.5.1](https://github.com/DavidD-21/F40Desk-macOS/releases/download/v2.5.1/F40Desk-2.5.1-Mac-arm64.zip) 适用于 Apple Silicon Mac，最低系统版本为 macOS 27.3。压缩包内的应用使用本地临时签名，未经过 Apple 公证。[发布说明](https://github.com/DavidD-21/F40Desk-macOS/releases/tag/v2.5.1)中提供 SHA-256 校验值。
 
 ### 从源码构建
 
@@ -28,7 +28,7 @@ open F40Desk.app
 构建脚本先运行 Swift 回归测试，再生成图标和应用并验证本地签名。应用未经过 Apple 公证。若安装了 Node.js，还可运行 `node Test/hotspot.mjs` 和 `node Test/login.mjs` 离线验证原厂表单交互。
 
 1. 用支持数据传输的 USB 接口连接 F40，允许本地网络访问。
-2. 核对管理地址 `192.168.0.1`，默认在中兴原厂页登录。登录成功后在「设置 → 钥匙串自动登录」保存确认过的管理密码。也可在登录前点「登录并记住…」使用本机卡片，验证成功后保存。自动登录失败会暂停后续尝试。
+2. 核对管理地址 `192.168.0.1`，默认在中兴原厂页登录。登录成功后在「设置 → 钥匙串自动登录」保存确认过的管理密码。也可在登录前点「登录并记住…」使用本机卡片，验证成功后保存。2.5.1 会区分断线和密码错误。若自动登录时断线，将核对原厂剩余次数和锁定状态，确认安全后再尝试恢复。原厂明确提示密码错误或锁定时会停止自动提交。
 3. 等收件箱刷新，在「设置」确认显示「Wi-Fi 已配对」。把 F40 接到充电宝后，让 Mac 连回该热点。应用会自动识别、登录并恢复已启用的转发。侧边栏会显示 USB、USB + Wi-Fi 或 Wi-Fi。接回 USB 时同样会自动识别。
 4. 关闭窗口后程序保留在菜单栏。点「停止」结束读取，或在菜单栏选择「退出」。
 

@@ -96,7 +96,7 @@ struct LoginPanel: View {
         } else {
           VStack(spacing: 16) {
             ProgressView().controlSize(.small)
-            Text(d.loginScreen == .filling ? "正在提交登录…" : "正在核对 F40 和登录页…")
+            Text(d.loginProgress).multilineTextAlignment(.center).frame(maxWidth: 460)
             Button("查看原厂页面") { d.useOriginal() }.buttonStyle(.link)
           }
         }

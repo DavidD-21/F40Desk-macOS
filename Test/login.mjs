@@ -34,7 +34,14 @@ location.origin="http://192.168.0.1"; location.hash="#home"; assert.equal(call(f
 location.hash="#login";doc.title="Other router"; assert.equal(call(fixture),"foreign");
 doc.title="RedCap";fields.push(new Input()); assert.equal(call(fixture),"wait");fields.pop();
 buttons.push(button);assert.equal(call(fixture),"wait");buttons.pop();
-dialogs.push({getClientRects:()=>[1]});assert.equal(call(fixture),"notice");dialogs.pop();
+const warning={getClientRects:()=>[1],closest:()=>null,matches:()=>true,innerText:""};
+dialogs.push(warning);assert.equal(call(fixture),"notice");
+warning.matches=()=>false;
+assert.equal(call(null),"ready");
+warning.innerText="密码错误";
+assert.equal(call(null),"notice");assert.equal(call(fixture),"notice");
+warning.innerText="登录已锁定";
+assert.equal(call(fixture),"notice");assert.equal(count,0);dialogs.pop();
 button.id="btnOther";assert.equal(call(fixture),"wait");button.id="btnLogin";
 field.value="already typed";assert.equal(call(fixture),"occupied");assert.equal(field.value,"already typed");
 field.value="";button.disabled=true;assert.equal(call(fixture),"disabled");assert.equal(field.value,"");

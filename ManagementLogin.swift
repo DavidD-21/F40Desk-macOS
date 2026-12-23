@@ -1,7 +1,89 @@
 import Foundation
 
 enum LoginScreen {
-  case checking, prompt, filling, submitting, original
+  case checking, unlocking, prompt, filling, submitting, original
+}
+
+// Read only the same lock and remaining-attempt indicators as the F40 login
+// page. Unknown, reduced or locked budgets never authorize a saved password.
+enum LoginAllowance: Equatable {
+  case full, limited, locked, unknown
+
+  static let query = "cmd=psw_fail_num_str,login_lock_time&multi_data=1"
+
+  init(_ reply: ObjectMap?) {
+    guard let reply else { self = .unknown; return }
+    let maximum = 5
+    guard let remaining = Int(str(reply["psw_fail_num_str"])), (0...maximum).contains(remaining)
+    else { self = .unknown; return }
+    if remaining == 0 { self = .locked; return }
+    guard let seconds = Int(str(reply["login_lock_time"])), seconds >= -1
+    else { self = .unknown; return }
+    // The F40 starts a 300-second timer even on a successful login. Its own
+    // page ends the lock when all five attempts are available. A running
+    // countdown alone must not permanently block the next launch.
+    self = remaining == maximum ? .full : .limited
+  }
+}
+
+// This state is bound to the same device as the Keychain entry. It contains
+// no credential, page text or device response. A pending attempt is distinct
+// from a confirmed rejection and survives a relaunch without becoming a ban.
+struct LoginRecovery: Codable, Equatable {
+  enum Reason: String, Codable { case interrupted, rejected, locked }
+  static let key = "F40.loginRecovery.v1"
+  static let oldKey = "F40.pausedLogin"
+  let device: String
+  let reason: Reason
+  let attempts: Int
+  let time: Date
+
+  var blocked: Bool { reason != .interrupted }
+  var explanation: String {
+    switch reason {
+    case .rejected: return "中兴提示密码错误，已暂停自动登录。请核对后选择「登录并记住…」。"
+    case .locked: return "中兴提示登录受限，已暂停自动登录。请等设备解除限制后再登录。"
+    case .interrupted: return "上次登录未收到确认，正在核对设备状态。"
+    }
+  }
+
+  static func load(_ id: String, defaults: UserDefaults = .standard) -> Self? {
+    if let data = defaults.data(forKey: key),
+      let state = try? JSONDecoder().decode(Self.self, from: data), state.device == id {
+      return state
+    }
+    // 2.5.0 wrote the same flag before submitting and on rejection. Only
+    // permit one controlled recovery when the live modem reports full attempts.
+    if defaults.string(forKey: oldKey) == id {
+      return Self(device: id, reason: .interrupted, attempts: 1, time: .distantPast)
+    }
+    return nil
+  }
+
+  static func clear(_ defaults: UserDefaults = .standard) {
+    defaults.removeObject(forKey: key)
+    defaults.removeObject(forKey: oldKey)
+  }
+
+  func save(_ defaults: UserDefaults = .standard) {
+    guard defaults.string(forKey: "F40.trusted") == device,
+      let data = try? JSONEncoder().encode(self) else { return }
+    defaults.set(data, forKey: Self.key)
+    if blocked { defaults.set(device, forKey: Self.oldKey) }
+  }
+
+  // Space one recovery attempt and bound ambiguous submissions across network
+  // flaps and relaunches. Only a fresh connection can start another window.
+  var retryDelay: TimeInterval { attempts < 2 ? 12 : 300 }
+  func remaining(at now: Date) -> TimeInterval {
+    max(0, min(retryDelay, retryDelay - now.timeIntervalSince(time)))
+  }
+
+  static func starting(_ id: String, previous: Self?, now: Date) -> Self {
+    let retry = previous.map { $0.device == id && $0.attempts == 1
+      && ($0.time == .distantPast || now.timeIntervalSince($0.time) < 300) } ?? false
+    return Self(device: id, reason: .interrupted, attempts: retry ? 2 : 1, time: now)
+  }
 }
 
 enum ManagementLogin {
@@ -32,7 +114,9 @@ enum ManagementLogin {
     const input = fields[0], button = buttons[0];
     if (input.id !== 'txtPwd' || button.id !== 'btnLogin' || input.form?.id !== 'frmLogin' ||
         input.form !== button.form || input.disabled || input.readOnly) return 'wait';
-    const dialog = Array.from(document.querySelectorAll('#confirm,[role=dialog],.modal')).some(visible);
+    const dialog = Array.from(document.querySelectorAll('#confirm,#result-overlay,[role=alert],[role=dialog],.modal,.error'))
+      .some(e=>visible(e) && !e.closest('#modalLoading,#progress') &&
+        (e.matches('#confirm,[role=dialog],.modal') || (e.innerText||'').trim()));
     if (dialog) return 'notice';
     if (input.value.length) return 'occupied';
     if (password === null) return 'ready';
@@ -65,8 +149,8 @@ enum ManagementLogin {
     if (/密码.{0,10}(错误|不正确|不对)|incorrect password|wrong password|invalid password/i.test(messages)) return 'rejected';
     if (/锁定|锁住|\blocked\b/i.test(messages)) return 'locked';
     const input = document.querySelector('#frmLogin #txtPwd');
+    if (messages.trim()) return 'notice';
     if (visible(input) && !input.value.length) return 'returned';
-    if (visible(input) && messages.trim()) return 'notice';
     return 'waiting';
     """#
 }

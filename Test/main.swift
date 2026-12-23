@@ -330,3 +330,55 @@ handoff.beginHandoff()
 let late=relayLetter("1-99","26,12,10,09,15,00")
 precondition(handoff.receive([1:[late]],now:now.addingTimeInterval(260)).isEmpty)
 print("PASS short handoff relays new items once, mirrors and long-disconnect backlog suppressed")
+
+// Recovery has to survive relaunch, but never infer a password error from a
+// broken transport. No Keychain access or live login is made by these tests.
+func checkLoginRecovery() {
+    let suite="local.f40desk.recovery.tests."+UUID().uuidString
+    let defaults=UserDefaults(suiteName:suite)!
+    defer {defaults.removePersistentDomain(forName:suite)}
+    let id="recovery-fixture"
+    defaults.set(id,forKey:"F40.trusted")
+    func read()->LoginRecovery? { LoginRecovery.load(id,defaults:defaults) }
+    precondition(read()==nil)
+    defaults.set(id,forKey:"F40.pausedLogin")
+    let legacy=read()!
+    precondition(!legacy.blocked && legacy.remaining(at:now)==0)
+    precondition(LoginRecovery.load("other",defaults:defaults)==nil)
+    let migration=LoginRecovery.starting(id,previous:legacy,now:now)
+    precondition(migration.attempts==2)
+    migration.save(defaults)
+    precondition(read()==migration && read()!.remaining(at:now.addingTimeInterval(2))>0)
+    LoginRecovery.clear(defaults)
+    precondition(read()==nil && defaults.string(forKey:"F40.pausedLogin")==nil)
+    let interrupted=LoginRecovery.starting(id,previous:nil,now:now)
+    interrupted.save(defaults)
+    precondition(defaults.string(forKey:"F40.pausedLogin")==nil)
+    precondition(!read()!.blocked && read()!.remaining(at:now)==12)
+    precondition(read()!.remaining(at:now.addingTimeInterval(12))==0)
+    let retry=LoginRecovery.starting(id,previous:read(),now:now.addingTimeInterval(12))
+    retry.save(defaults)
+    precondition(read()!.attempts==2 && read()!.remaining(at:now.addingTimeInterval(24))>0)
+    precondition(read()!.remaining(at:now.addingTimeInterval(312))==0)
+    for reason in [LoginRecovery.Reason.rejected,.locked] {
+        LoginRecovery(device:id,reason:reason,attempts:0,time:now).save(defaults)
+        precondition(read()!.blocked && read()!.reason==reason && defaults.string(forKey:"F40.pausedLogin")==id)
+        LoginRecovery.starting("other",previous:nil,now:now).save(defaults)
+        precondition(read()!.reason==reason)
+        LoginRecovery.clear(defaults)
+        precondition(read()==nil)
+    }
+    func allowance(_ left:Any, _ lock:Any) -> LoginAllowance {
+        LoginAllowance(["psw_fail_num_str":left,"login_lock_time":lock])
+    }
+    precondition(allowance("5","-1") == .full && allowance(5,0) == .full)
+    for left in 1...4 {precondition(allowance(left,"-1") == .limited)}
+    precondition(allowance(0,0) == .locked && allowance(0,"120") == .locked)
+    precondition(allowance(4,"120") == .limited && allowance("5","294") == .full)
+    precondition(allowance("5","300") == .full && allowance("5","1") == .full)
+    precondition(LoginAllowance(nil) == .unknown && LoginAllowance([:]) == .unknown)
+    precondition(allowance(6,0) == .unknown && allowance(5,"") == .unknown)
+    precondition(allowance("invalid",0) == .unknown && allowance(5,-2) == .unknown)
+    print("PASS legacy pause, bounded recovery, explicit refusals, device binding and lock indicators")
+}
+checkLoginRecovery()

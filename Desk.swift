@@ -50,6 +50,9 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
     var loginDevice: String?
     var enrollment: LoginEnrollment?
     var restoringDevice: String?
+    var sessionConfirmed=false
+    var readingKeychain=false
+    @Published var loginProgress="正在核对 F40 和登录页…"
     var loginDeadline = Date.distantPast
     var triedLogin=false
     var persistedAt=Date.distantPast
@@ -131,7 +134,9 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
     }
     private func switchLink(to path:F40Link?, automatic:Bool){
         let old = link
-        if logged || old == nil || old?.deviceID != path?.deviceID || automatic {triedLogin=false}
+        // Each new portal may check device status. The persistent recovery
+        // record limits actual password submissions across portals and launches.
+        triedLogin=false
         let keepWindow = automatic && relayConfig != nil
             && (old == nil || old?.deviceID == relayConfig?.deviceID)
             && (path == nil || path?.deviceID == relayConfig?.deviceID)
@@ -173,6 +178,13 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
         loadPortal()
         return true
     }
+    func retryInterruptedLogin() -> Bool {
+        guard let id=restoringDevice, currentDeviceID==id, let link,
+              let state=LoginRecovery.load(id), !state.blocked, state.attempts==1
+        else {return false}
+        switchLink(to:link,automatic:true)
+        return true
+    }
     func closeSession(){
         paused=true
         switchLink(to:nil,automatic:false)
@@ -202,19 +214,27 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
         }
         guard let link else {return}
         if Date().timeIntervalSince(lastInspect)>12 {lab.inspect(link.usb ?? "");lastInspect=Date()}
+        let beforeTimeout=generation
         checkLoginTimeout()
+        guard generation==beforeTimeout else{return}
         if logged && !wifiOnly {lab.tick()}
         guard !device.isEmpty,!changing,!busy,Date()>=next else{return}
         if web.isLoading || web.url?.host != baseURL.host {return}
         let route=web.url?.fragment ?? ""
         guard !route.isEmpty, route != "login", !route.contains("wizard") else {
             if logged {
-                let recover = !admin && !lastCheck.isEmpty && Date() >= retryAfter
+                let recover = !admin && (sessionConfirmed || restoringDevice != nil || !lastCheck.isEmpty)
                 reset(handoff:recover)
-                if recover {triedLogin=false; retryAfter=Date().addingTimeInterval(60)}
+                if recover {
+                    triedLogin=false
+                    next=max(Date(),retryAfter)
+                    if next>Date() {loginProgress="管理页会话已结束，稍后自动重新连接…"}
+                    retryAfter=next.addingTimeInterval(60)
+                    loginDeadline=next.addingTimeInterval(15)
+                }
                 status="管理页会话已结束"
             }
-            if route=="login" {tryLogin()}
+            if route=="login",Date()>=next {tryLogin()}
             return
         }
         if !logged {
@@ -223,6 +243,11 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
             Task {
                 try? await Task.sleep(nanoseconds:480_000_000)
                 guard generation==id else{return}
+                if restoringDevice != nil {
+                    let authenticated=await get("cmd=loginfo&multi_data=1")
+                    guard generation==id else{return}
+                    if authenticated?["loginfo"] as? String=="ok" {confirmRestoration()}
+                }
                 await captureSlot(id)
                 guard generation==id else{return}
                 busy=false
@@ -240,9 +265,13 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
         }
     }
     func get(_ query:String) async ->ObjectMap? {
-        guard !paused,logged,web.url?.host==baseURL.host,currentDeviceID != nil else{return nil}
+        let preflight = query == LoginAllowance.query
+        guard !paused, currentDeviceID != nil, ManagementLogin.isPortal(web.url),
+              preflight ? (!logged && ManagementLogin.isLogin(web.url, title:web.title)) : logged
+        else {return nil}
         let js="""
-        if(location.origin!=='http://192.168.0.1' || location.hash==='#login')return null;
+        if(location.origin!=='http://192.168.0.1' || location.pathname!=='/index.html' ||
+           (location.hash==='#login')!==preflight)return null;
         const c=new AbortController(),t=setTimeout(()=>c.abort(),5000);
         try{
           const r=await fetch('/goform/goform_get_cmd_process?isTest=false&'+query,
@@ -254,7 +283,7 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
         }catch(e){return null}finally{clearTimeout(t)}
         """
         let obj:Any? = await withCheckedContinuation { continuation in
-            web.callAsyncJavaScript(js,arguments:["query":query],in:nil,in:.defaultClient) { result in continuation.resume(returning:try? result.get()) }
+            web.callAsyncJavaScript(js,arguments:["query":query,"preflight":preflight],in:nil,in:.defaultClient) { result in continuation.resume(returning:try? result.get()) }
         }
         return obj as? ObjectMap
     }
@@ -296,9 +325,17 @@ let baseURL=URL(string:"http://192.168.0.1/index.html")!
         if success.isEmpty {
             errors+=1;sms="未获得短信列表 · 请检查登录或固件支持"
             if errors>=3 {
-                // Allow an already validated modem to reboot without latching the
-                // user-controlled Stop state. Unverified credentials stay paused.
-                if !admin, !lastCheck.isEmpty, Date() >= retryAfter, let link, currentDeviceID != nil {
+                // SMS can be unavailable even after the login was confirmed.
+                // Keep the authenticated session alive instead of resubmitting.
+                let auth=await get("cmd=loginfo&multi_data=1")
+                guard generation==gen else{return}
+                if auth?["loginfo"] as? String=="ok" {
+                    confirmRestoration()
+                    status="已登录，等待设备收件箱恢复"
+                    return
+                }
+                if !admin, sessionConfirmed || restoringDevice != nil || !lastCheck.isEmpty,
+                   Date() >= retryAfter, let link, currentDeviceID != nil {
                     switchLink(to:link,automatic:true)
                     retryAfter=Date().addingTimeInterval(60)
                 } else {

@@ -371,7 +371,7 @@ struct SettingsTab: View {
           .fixedSize(horizontal: false, vertical: true)
         if d.remembered {
           HStack {
-            Text(d.loginPaused ? "上次自动登录未确认成功，已暂停" : "已为指定设备启用")
+            Text(d.loginSettingsStatus)
             Spacer()
             Button("关闭并移除本应用副本") { d.confirmAction = "移除登录副本" }
           }
